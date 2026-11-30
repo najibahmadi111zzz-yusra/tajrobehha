@@ -1,10 +1,11 @@
 package com.tajro.app;
-
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.os.Bundle;
 import android.content.Context;
 import android.content.Intent;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
 import android.net.Uri;
 import android.util.Base64;
 import android.util.Log;
@@ -53,10 +54,8 @@ import java.net.HttpURLConnection;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.recyclerview.widget.LinearLayoutManager;
-
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.FirebaseUser;
 import com.google.android.gms.tasks.Tasks;
@@ -69,7 +68,6 @@ import com.google.firebase.firestore.CollectionReference;
 import com.google.firebase.firestore.FieldValue;
 import com.google.firebase.firestore.Source;
 import com.google.firebase.firestore.ListenerRegistration;
-
 import java.net.URL;
 import java.util.Calendar;
 import java.util.Date;
@@ -83,15 +81,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-
 public class ExperienceListActivity extends Activity {
-
     private static final String SUPABASE_URL =
             "https://gorbhuqmkjlkrklhasdh.supabase.co";
     private static final String SUPABASE_PUBLISHABLE_KEY =
             "sb_publishable_a02sM3MABB4afGU90ZBdFA_OTYG6gUs";
     private static final String PROFILE_BUCKET = "profile_photos_public";
-
     private FirebaseFirestore db;
     private FirebaseAuth auth;
     private LinearLayout layout;
@@ -110,7 +105,6 @@ public class ExperienceListActivity extends Activity {
     private boolean pullGestureStarted = false;
     private int appliedThemeColor;
     private boolean appliedNightMode;
-
     // فید به‌صورت صفحه‌ای دریافت می‌شود تا با زیادشدن پست‌ها حافظه و اینترنت بی‌جهت مصرف نشود.
     private static final int EXPERIENCE_PAGE_SIZE = 20;
     private DocumentSnapshot lastExperienceDocument = null;
@@ -119,7 +113,6 @@ public class ExperienceListActivity extends Activity {
     private boolean isLoadingMoreExperiences = false;
     private int experienceFeedGeneration = 0;
     private Button loadMoreExperiencesButton;
-
     // فقط یک ویدیوی فید در هر لحظه پخش می‌شود.
     private VideoView activeExperienceVideo;
     private TextView activeExperienceVideoControl;
@@ -128,18 +121,24 @@ public class ExperienceListActivity extends Activity {
     private VideoView pendingAutoStartExperienceVideo;
     private TextView pendingAutoStartExperienceVideoControl;
     private String pendingAutoStartExperienceVideoKey;
-
     // اشتراک‌گذاری درخواست پروفایل بین کارت‌های یک کاربر؛ جلوگیری از خواندن تکراری Firestore
     private final Map<String, UserProfileData> userProfileCache = new HashMap<>();
     private final Map<String, List<ProfileViewTarget>> pendingProfileTargets = new HashMap<>();
     private final Set<String> userProfileRequests = new HashSet<>();
-
+    private final Map<String, List<ProfileViewTarget>> activeProfileTargets = new HashMap<>();
+    private boolean profileSyncReceiverRegistered = false;
+    private final BroadcastReceiver profileSyncReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            String changedUserId = intent == null ? null : intent.getStringExtra("userId");
+            if (changedUserId == null || changedUserId.trim().isEmpty() || db == null) return;
+            refreshUserProfileTargets(changedUserId);
+        }
+    };
     // تعداد محدود کارگرها برای دانلود عکس‌ها؛ جلوگیری از ساخت ده‌ها Thread هم‌زمان
     private static final ExecutorService IMAGE_EXECUTOR = Executors.newFixedThreadPool(3);
     // جلوگیری از شروع چند دانلود آفلاین برای یک ویدیو
     private final Set<String> videosBeingCached = Collections.synchronizedSet(new HashSet<>());
     private static final long MAX_OFFLINE_VIDEO_CACHE_BYTES = 150L * 1024L * 1024L;
-
     private static class UserProfileData {
         final String name;
         final String photoUrl;
@@ -148,7 +147,6 @@ public class ExperienceListActivity extends Activity {
             this.photoUrl = photoUrl;
         }
     }
-
     private static class ProfileViewTarget {
         final TextView nameView;
         final ImageView imageView;
@@ -159,7 +157,6 @@ public class ExperienceListActivity extends Activity {
             this.imageView = imageView;
         }
     }
-
     // فرم انتشار تجربه در همین صفحه
     private boolean isPublishing = false;
     private Dialog activeOperationDialog;
@@ -183,33 +180,26 @@ public class ExperienceListActivity extends Activity {
     private EditText experienceTitleField;
     private EditText experienceTextField;
     private Button publishButton;
-
     /*
      * جلوگیری از نمایش یک تجربه تکراری
      */
     private Set<String> displayedExperienceKeys =
             new HashSet<>();
-
     // ================================
     // اعمال زبان
     // ================================
-
     @Override
     protected void attachBaseContext(Context newBase) {
         super.attachBaseContext(
                 LanguageManager.applyLanguage(newBase)
         );
     }
-
     // ================================
     // ترجمه
     // ================================
-
     private String text(String fa) {
-
         String lang =
                 LanguageManager.getLanguage(this);
-
         // English
         if ("en".equals(lang)) {
             if (fa.equals("ذخیره‌شده")) return "Saved";
@@ -219,7 +209,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("ذخیره")) return "Save";
             if (fa.equals("اشتراک‌گذاری")) return "Share";
             if (fa.equals("پروفایل")) return "Profile";
-
             // Bookmark feature translations
             if (fa.equals("🔖 ذخیره")) return "🔖 Save";
             if (fa.equals("🔖 ذخیره‌شده")) return "🔖 Saved";
@@ -231,7 +220,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("بررسی وضعیت ذخیره ناموفق بود.")) return "Could not check the saved status.";
             if (fa.equals("خطا در بارگذاری وضعیت ذخیره.")) return "Could not load the saved status.";
             if (fa.equals("تجربه")) return "Experience";
-
             if (fa.equals("تجربه‌ها")) return "Experiences";
             if (fa.equals("📚 تجربه‌های کاربران")) return "📚 Users' Experiences";
             if (fa.equals("هر تجربه یک درس و هر داستان چراغیست")) return "Every Experience Is a Lesson, Every Story a Light";
@@ -244,59 +232,42 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("داستان منتشر شد.")) return "Story published.";
             if (fa.equals("هنوز دوستی اضافه نشده است.")) return "No friends added yet.";
             if (fa.equals("این داستان پس از ۲۴ ساعت ناپدید می‌شود.")) return "This story disappears after 24 hours.";
-
             if (fa.equals("⋮ گزینه‌های تجربه")) return "⋮ Experience options";
             if (fa.equals("شریک‌سازی تجربه")) return "Share experience";
-
             if (fa.equals("هنوز تجربه‌ای منتشر نشده است.\n\nاولین تجربه خود را ثبت کنید! ✍️"))
                 return "No experiences have been published yet.\n\nShare your first experience! ✍️";
-
             if (fa.equals("بدون عنوان"))
                 return "No title";
-
             if (fa.equals("کاربر"))
                 return "User";
-
             if (fa.equals("برای لایک کردن وارد حساب شوید"))
                 return "Please log in to like";
-
             if (fa.equals("✏️ ویرایش"))
                 return "✏️ Edit";
-
             if (fa.equals("🗑️ حذف"))
                 return "🗑️ Delete";
-
             if (fa.equals("مطمئن هستید این تجربه حذف شود؟"))
                 return "Are you sure you want to delete this experience?";
-
             if (fa.equals("لغو"))
                 return "Cancel";
-
             if (fa.equals("حذف"))
                 return "Delete";
-
             if (fa.equals("تجربه حذف شد 🗑️"))
                 return "Experience deleted 🗑️";
-
             if (fa.equals("خطا در حذف تجربه"))
                 return "Error deleting experience";
-
             if (fa.equals("خطا در دریافت تجربه‌ها"))
                 return "Error loading experiences";
             if (fa.equals("بارگذاری تجربه‌های بیشتر")) return "Load more experiences";
             if (fa.equals("در حال بارگذاری…")) return "Loading…";
             if (fa.equals("برای دریافت تجربه‌های بیشتر اتصال اینترنت لازم است.")) return "An internet connection is required to load more experiences.";
             if (fa.equals("بارگذاری تجربه‌های بیشتر ناموفق بود.")) return "Could not load more experiences.";
-
             if (fa.equals("خطا در برداشتن لایک"))
                 return "Error removing like";
-
             if (fa.equals("خطا در ثبت لایک"))
                 return "Error adding like";
-
             if (fa.equals("خطا در بررسی لایک"))
                 return "Error checking like";
-        
             if (fa.equals("کامنت را ویرایش کنید")) return "Edit comment";
             if (fa.equals("ویرایش")) return "Edit";
             if (fa.equals("حذف کامنت")) return "Delete comment";
@@ -310,10 +281,8 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("حذف از ذخیره‌شده‌ها")) return "Remove from saved";
             if (fa.equals("تجربه ذخیره‌شده در دسترس نیست.")) return "This saved experience is unavailable.";
             if (fa.equals("برای دیدن تجربه‌های ذخیره‌شده وارد حساب شوید.")) return "Please log in to view saved experiences.";
-
             if (fa.equals("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید")) return "View experiences you saved for later";
             if (fa.equals("خطا در بارگذاری تجربه‌های ذخیره‌شده.")) return "Could not load saved experiences.";
-
             // V6: complete settings, stories, and profile translations
             if (fa.equals("تنظیمات")) return "Settings";
             if (fa.equals("چت خصوصی")) return "Private chat";
@@ -359,7 +328,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("رد")) return "Decline";
             if (fa.equals("بستن")) return "Close";
         }
-
         // پښتو
         if ("ps".equals(lang)) {
             if (fa.equals("ذخیره‌شده")) return "خوندي شوې";
@@ -369,7 +337,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("ذخیره")) return "خوندي کول";
             if (fa.equals("اشتراک‌گذاری")) return "شریکول";
             if (fa.equals("پروفایل")) return "پروفایل";
-
             // Bookmark feature translations
             if (fa.equals("🔖 ذخیره")) return "🔖 خوندي کول";
             if (fa.equals("🔖 ذخیره‌شده")) return "🔖 خوندي شوې";
@@ -381,7 +348,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("بررسی وضعیت ذخیره ناموفق بود.")) return "د خوندي کېدو حالت کتل ناکام شول.";
             if (fa.equals("خطا در بارگذاری وضعیت ذخیره.")) return "د خوندي کېدو حالت پورته کول ناکام شول.";
             if (fa.equals("تجربه")) return "تجربه";
-
             if (fa.equals("تجربه‌ها")) return "تجربې";
             if (fa.equals("📚 تجربه‌های کاربران")) return "📚 د کاروونکو تجربې";
             if (fa.equals("هر تجربه یک درس و هر داستان چراغیست")) return "هره تجربه یو درس دی او هره کیسه یوه رڼا ده";
@@ -394,59 +360,42 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("داستان منتشر شد.")) return "کیسه خپره شوه.";
             if (fa.equals("هنوز دوستی اضافه نشده است.")) return "تر اوسه ملګری نه دی زیات شوی.";
             if (fa.equals("این داستان پس از ۲۴ ساعت ناپدید می‌شود.")) return "دا کیسه له ۲۴ ساعتونو وروسته ورکېږي.";
-
             if (fa.equals("⋮ گزینه‌های تجربه")) return "⋮ د تجربې اختیارونه";
             if (fa.equals("شریک‌سازی تجربه")) return "تجربه شریکول";
-
             if (fa.equals("هنوز تجربه‌ای منتشر نشده است.\n\nاولین تجربه خود را ثبت کنید! ✍️"))
                 return "تر اوسه هېڅ تجربه نه ده خپره شوې.\n\nخپله لومړۍ تجربه ثبت کړئ! ✍️";
-
             if (fa.equals("بدون عنوان"))
                 return "بې سرلیک";
-
             if (fa.equals("کاربر"))
                 return "کارن";
-
             if (fa.equals("برای لایک کردن وارد حساب شوید"))
                 return "د خوښولو لپاره خپل حساب ته ننوځئ";
-
             if (fa.equals("✏️ ویرایش"))
                 return "✏️ سمون";
-
             if (fa.equals("🗑️ حذف"))
                 return "🗑️ ړنګول";
-
             if (fa.equals("مطمئن هستید این تجربه حذف شود؟"))
                 return "ایا ډاډه یاست چې دا تجربه ړنګه شي؟";
-
             if (fa.equals("لغو"))
                 return "لغوه";
-
             if (fa.equals("حذف"))
                 return "ړنګول";
-
             if (fa.equals("تجربه حذف شد 🗑️"))
                 return "تجربه ړنګه شوه 🗑️";
-
             if (fa.equals("خطا در حذف تجربه"))
                 return "د تجربې په ړنګولو کې تېروتنه";
-
             if (fa.equals("خطا در دریافت تجربه‌ها"))
                 return "د تجربو په ترلاسه کولو کې تېروتنه";
             if (fa.equals("بارگذاری تجربه‌های بیشتر")) return "نورې تجربې پورته کړئ";
             if (fa.equals("در حال بارگذاری…")) return "پورته کېږي…";
             if (fa.equals("برای دریافت تجربه‌های بیشتر اتصال اینترنت لازم است.")) return "د نورو تجربو لپاره انټرنېټ ته اړتیا ده.";
             if (fa.equals("بارگذاری تجربه‌های بیشتر ناموفق بود.")) return "د نورو تجربو پورته کول ناکام شول.";
-
             if (fa.equals("خطا در برداشتن لایک"))
                 return "د خوښونې په لرې کولو کې تېروتنه";
-
             if (fa.equals("خطا در ثبت لایک"))
                 return "د خوښونې په ثبتولو کې تېروتنه";
-
             if (fa.equals("خطا در بررسی لایک"))
                 return "د خوښونې په کتلو کې تېروتنه";
-        
             if (fa.equals("کامنت را ویرایش کنید")) return "تبصره سمول کړئ";
             if (fa.equals("ویرایش")) return "سمون";
             if (fa.equals("حذف کامنت")) return "تبصره ړنګول";
@@ -460,10 +409,8 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("حذف از ذخیره‌شده‌ها")) return "له خوندي شوو څخه لرې کول";
             if (fa.equals("تجربه ذخیره‌شده در دسترس نیست.")) return "دا خوندي شوې تجربه شتون نه لري.";
             if (fa.equals("برای دیدن تجربه‌های ذخیره‌شده وارد حساب شوید.")) return "د خوندي شوو تجربو د لیدلو لپاره خپل حساب ته ننوځئ.";
-
             if (fa.equals("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید")) return "هغه تجربې وګورئ چې وروسته مو لپاره خوندي کړې دي";
             if (fa.equals("خطا در بارگذاری تجربه‌های ذخیره‌شده.")) return "د خوندي شوو تجربو په پورته کولو کې تېروتنه.";
-
             // V6: complete settings, stories, and profile translations
             if (fa.equals("تنظیمات")) return "امستنې";
             if (fa.equals("چت خصوصی")) return "ځانګړې خبرې";
@@ -508,7 +455,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("قبول")) return "منل";
             if (fa.equals("رد")) return "ردول";
         }
-
         // اردو
         if ("ur".equals(lang)) {
             if (fa.equals("ذخیره‌شده")) return "محفوظ شدہ";
@@ -518,7 +464,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("ذخیره")) return "محفوظ کریں";
             if (fa.equals("اشتراک‌گذاری")) return "شیئر کریں";
             if (fa.equals("پروفایل")) return "پروفائل";
-
             // Bookmark feature translations
             if (fa.equals("🔖 ذخیره")) return "🔖 محفوظ کریں";
             if (fa.equals("🔖 ذخیره‌شده")) return "🔖 محفوظ شدہ";
@@ -530,7 +475,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("بررسی وضعیت ذخیره ناموفق بود.")) return "محفوظ ہونے کی حالت معلوم نہیں ہو سکی۔";
             if (fa.equals("خطا در بارگذاری وضعیت ذخیره.")) return "محفوظ شدہ حالت لوڈ نہیں ہو سکی۔";
             if (fa.equals("تجربه")) return "تجربہ";
-
             if (fa.equals("تجربه‌ها")) return "تجربات";
             if (fa.equals("📚 تجربه‌های کاربران")) return "📚 صارفین کے تجربات";
             if (fa.equals("هر تجربه یک درس و هر داستان چراغیست")) return "ہر تجربہ ایک سبق ہے اور ہر کہانی ایک چراغ ہے";
@@ -543,59 +487,42 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("داستان منتشر شد.")) return "کہانی شائع ہو گئی۔";
             if (fa.equals("هنوز دوستی اضافه نشده است.")) return "ابھی کوئی دوست شامل نہیں۔";
             if (fa.equals("این داستان پس از ۲۴ ساعت ناپدید می‌شود.")) return "یہ کہانی ۲۴ گھنٹے بعد غائب ہو جائے گی۔";
-
             if (fa.equals("⋮ گزینه‌های تجربه")) return "⋮ تجربے کے اختیارات";
             if (fa.equals("شریک‌سازی تجربه")) return "تجربہ شیئر کریں";
-
             if (fa.equals("هنوز تجربه‌ای منتشر نشده است.\n\nاولین تجربه خود را ثبت کنید! ✍️"))
                 return "ابھی تک کوئی تجربہ شائع نہیں ہوا۔\n\nاپنا پہلا تجربہ شیئر کریں! ✍️";
-
             if (fa.equals("بدون عنوان"))
                 return "بغیر عنوان";
-
             if (fa.equals("کاربر"))
                 return "صارف";
-
             if (fa.equals("برای لایک کردن وارد حساب شوید"))
                 return "لائک کرنے کے لیے اپنے اکاؤنٹ میں لاگ اِن کریں";
-
             if (fa.equals("✏️ ویرایش"))
                 return "✏️ ترمیم";
-
             if (fa.equals("🗑️ حذف"))
                 return "🗑️ حذف";
-
             if (fa.equals("مطمئن هستید این تجربه حذف شود؟"))
                 return "کیا آپ واقعی یہ تجربہ حذف کرنا چاہتے ہیں؟";
-
             if (fa.equals("لغو"))
                 return "منسوخ";
-
             if (fa.equals("حذف"))
                 return "حذف";
-
             if (fa.equals("تجربه حذف شد 🗑️"))
                 return "تجربہ حذف ہوگیا 🗑️";
-
             if (fa.equals("خطا در حذف تجربه"))
                 return "تجربہ حذف کرنے میں خرابی";
-
             if (fa.equals("خطا در دریافت تجربه‌ها"))
                 return "تجربات حاصل کرنے میں خرابی";
             if (fa.equals("بارگذاری تجربه‌های بیشتر")) return "مزید تجربات لوڈ کریں";
             if (fa.equals("در حال بارگذاری…")) return "لوڈ ہو رہا ہے…";
             if (fa.equals("برای دریافت تجربه‌های بیشتر اتصال اینترنت لازم است.")) return "مزید تجربات کے لیے انٹرنیٹ کنکشن ضروری ہے۔";
             if (fa.equals("بارگذاری تجربه‌های بیشتر ناموفق بود.")) return "مزید تجربات لوڈ نہیں ہو سکے۔";
-
             if (fa.equals("خطا در برداشتن لایک"))
                 return "لائک ہٹانے میں خرابی";
-
             if (fa.equals("خطا در ثبت لایک"))
                 return "لائک کرنے میں خرابی";
-
             if (fa.equals("خطا در بررسی لایک"))
                 return "لائک چیک کرنے میں خرابی";
-        
             if (fa.equals("کامنت را ویرایش کنید")) return "تبصرہ ترمیم کریں";
             if (fa.equals("ویرایش")) return "ترمیم";
             if (fa.equals("حذف کامنت")) return "تبصرہ حذف کریں";
@@ -609,10 +536,8 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("حذف از ذخیره‌شده‌ها")) return "محفوظ فہرست سے ہٹائیں";
             if (fa.equals("تجربه ذخیره‌شده در دسترس نیست.")) return "یہ محفوظ تجربہ دستیاب نہیں۔";
             if (fa.equals("برای دیدن تجربه‌های ذخیره‌شده وارد حساب شوید.")) return "محفوظ تجربات دیکھنے کے لیے لاگ اِن کریں۔";
-
             if (fa.equals("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید")) return "بعد کے لیے محفوظ کیے گئے تجربات دیکھیں";
             if (fa.equals("خطا در بارگذاری تجربه‌های ذخیره‌شده.")) return "محفوظ تجربات لوڈ نہیں ہو سکے۔";
-
             // V6: complete settings, stories, and profile translations
             if (fa.equals("تنظیمات")) return "ترتیبات";
             if (fa.equals("چت خصوصی")) return "نجی چیٹ";
@@ -657,7 +582,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("قبول")) return "قبول کریں";
             if (fa.equals("رد")) return "مسترد کریں";
         }
-
         // हिन्दी
         if ("hi".equals(lang)) {
             if (fa.equals("ذخیره‌شده")) return "सहेजा गया";
@@ -667,7 +591,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("ذخیره")) return "सहेजें";
             if (fa.equals("اشتراک‌گذاری")) return "साझा करें";
             if (fa.equals("پروفایل")) return "प्रोफ़ाइल";
-
             // Bookmark feature translations
             if (fa.equals("🔖 ذخیره")) return "🔖 सहेजें";
             if (fa.equals("🔖 ذخیره‌شده")) return "🔖 सहेजा गया";
@@ -679,7 +602,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("بررسی وضعیت ذخیره ناموفق بود.")) return "सहेजने की स्थिति जाँची नहीं जा सकी।";
             if (fa.equals("خطا در بارگذاری وضعیت ذخیره.")) return "सहेजने की स्थिति लोड नहीं हो सकी।";
             if (fa.equals("تجربه")) return "अनुभव";
-
             if (fa.equals("تجربه‌ها")) return "अनुभव";
             if (fa.equals("📚 تجربه‌های کاربران")) return "📚 उपयोगकर्ताओं के अनुभव";
             if (fa.equals("هر تجربه یک درس و هر داستان چراغیست")) return "हर अनुभव एक सबक है और हर कहानी एक रोशनी है";
@@ -692,59 +614,42 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("داستان منتشر شد.")) return "कहानी प्रकाशित हुई।";
             if (fa.equals("هنوز دوستی اضافه نشده است.")) return "अभी कोई मित्र नहीं जोड़ा गया है।";
             if (fa.equals("این داستان پس از ۲۴ ساعت ناپدید می‌شود.")) return "यह कहानी २४ घंटे बाद गायब हो जाएगी।";
-
             if (fa.equals("⋮ گزینه‌های تجربه")) return "⋮ अनुभव विकल्प";
             if (fa.equals("شریک‌سازی تجربه")) return "अनुभव साझा करें";
-
             if (fa.equals("هنوز تجربه‌ای منتشر نشده است.\n\nاولین تجربه خود را ثبت کنید! ✍️"))
                 return "अभी तक कोई अनुभव प्रकाशित नहीं हुआ है।\n\nअपना पहला अनुभव साझा करें! ✍️";
-
             if (fa.equals("بدون عنوان"))
                 return "बिना शीर्षक";
-
             if (fa.equals("کاربر"))
                 return "उपयोगकर्ता";
-
             if (fa.equals("برای لایک کردن وارد حساب شوید"))
                 return "लाइक करने के लिए अपने खाते में लॉग इन करें";
-
             if (fa.equals("✏️ ویرایش"))
                 return "✏️ संपादित करें";
-
             if (fa.equals("🗑️ حذف"))
                 return "🗑️ हटाएँ";
-
             if (fa.equals("مطمئن هستید این تجربه حذف شود؟"))
                 return "क्या आप वाकई इस अनुभव को हटाना चाहते हैं?";
-
             if (fa.equals("لغو"))
                 return "रद्द करें";
-
             if (fa.equals("حذف"))
                 return "हटाएँ";
-
             if (fa.equals("تجربه حذف شد 🗑️"))
                 return "अनुभव हटा दिया गया 🗑️";
-
             if (fa.equals("خطا در حذف تجربه"))
                 return "अनुभव हटाने में त्रुटि";
-
             if (fa.equals("خطا در دریافت تجربه‌ها"))
                 return "अनुभव प्राप्त करने में त्रुटि";
             if (fa.equals("بارگذاری تجربه‌های بیشتر")) return "और अनुभव लोड करें";
             if (fa.equals("در حال بارگذاری…")) return "लोड हो रहा है…";
             if (fa.equals("برای دریافت تجربه‌های بیشتر اتصال اینترنت لازم است.")) return "और अनुभव लोड करने के लिए इंटरनेट कनेक्शन आवश्यक है।";
             if (fa.equals("بارگذاری تجربه‌های بیشتر ناموفق بود.")) return "और अनुभव लोड नहीं हो सके।";
-
             if (fa.equals("خطا در برداشتن لایک"))
                 return "लाइक हटाने में त्रुटि";
-
             if (fa.equals("خطا در ثبت لایک"))
                 return "लाइक करने में त्रुटि";
-
             if (fa.equals("خطا در بررسی لایک"))
                 return "लाइक जाँचने में त्रुटि";
-        
             if (fa.equals("کامنت را ویرایش کنید")) return "टिप्पणी संपादित करें";
             if (fa.equals("ویرایش")) return "संपादित करें";
             if (fa.equals("حذف کامنت")) return "टिप्पणी हटाएँ";
@@ -758,10 +663,8 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("حذف از ذخیره‌شده‌ها")) return "सहेजी गई सूची से हटाएँ";
             if (fa.equals("تجربه ذخیره‌شده در دسترس نیست.")) return "यह सहेजा गया अनुभव उपलब्ध नहीं है।";
             if (fa.equals("برای دیدن تجربه‌های ذخیره‌شده وارد حساب شوید.")) return "सहेजे गए अनुभव देखने के लिए लॉग इन करें।";
-
             if (fa.equals("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید")) return "बाद के लिए सहेजे गए अनुभव देखें";
             if (fa.equals("خطا در بارگذاری تجربه‌های ذخیره‌شده.")) return "सहेजे गए अनुभव लोड नहीं हो सके।";
-
             // V6: complete settings, stories, and profile translations
             if (fa.equals("تنظیمات")) return "सेटिंग्स";
             if (fa.equals("چت خصوصی")) return "निजी चैट";
@@ -806,7 +709,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("قبول")) return "स्वीकार करें";
             if (fa.equals("رد")) return "अस्वीकार करें";
         }
-
         // متن‌های فرم انتشار تجربه
         if ("en".equals(lang)) {
             if (fa.equals("✍️ ثبت تجربه جدید")) return "✍️ Share an Experience";
@@ -868,7 +770,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("⏳ در حال بررسی...")) return "⏳ जाँच हो रही है...";
             if (fa.equals("تجربه با موفقیت منتشر شد! 🎉")) return "अनुभव सफलतापूर्वक प्रकाशित हुआ! 🎉";
         }
-
         // العربية
         if ("ar".equals(lang)) {
             if (fa.equals("ذخیره‌شده")) return "محفوظ";
@@ -878,7 +779,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("ذخیره")) return "حفظ";
             if (fa.equals("اشتراک‌گذاری")) return "مشاركة";
             if (fa.equals("پروفایل")) return "الملف الشخصي";
-
             // Bookmark feature translations
             if (fa.equals("🔖 ذخیره")) return "🔖 حفظ";
             if (fa.equals("🔖 ذخیره‌شده")) return "🔖 محفوظ";
@@ -1016,7 +916,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("رد شد")) return "تم الرفض";
             if (fa.equals("پاسخ ثبت شد.")) return "تم تسجيل الرد.";
             if (fa.equals("ثبت پاسخ ناموفق بود؛ قوانین فایربیس را بررسی کنید.")) return "فشل تسجيل الرد؛ تحقق من قواعد Firebase.";
-        
             if (fa.equals("کامنت را ویرایش کنید")) return "تعديل التعليق";
             if (fa.equals("ویرایش")) return "تعديل";
             if (fa.equals("حذف کامنت")) return "حذف التعليق";
@@ -1030,10 +929,8 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("حذف از ذخیره‌شده‌ها")) return "إزالة من المحفوظات";
             if (fa.equals("تجربه ذخیره‌شده در دسترس نیست.")) return "هذه التجربة المحفوظة غير متاحة.";
             if (fa.equals("برای دیدن تجربه‌های ذخیره‌شده وارد حساب شوید.")) return "يرجى تسجيل الدخول لرؤية التجارب المحفوظة.";
-
             if (fa.equals("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید")) return "عرض التجارب التي حفظتها لوقت لاحق";
             if (fa.equals("خطا در بارگذاری تجربه‌های ذخیره‌شده.")) return "تعذّر تحميل التجارب المحفوظة.";
-
             // V6: complete settings, stories, and profile translations
             if (fa.equals("تنظیمات")) return "الإعدادات";
             if (fa.equals("چت خصوصی")) return "محادثة خاصة";
@@ -1076,7 +973,6 @@ public class ExperienceListActivity extends Activity {
             if (fa.equals("قبول")) return "قبول";
             if (fa.equals("رد")) return "رفض";
         }
-
         // V7: complete translations for story, video, publishing, and reaction flows
         if ("en".equals(lang)) {
             if (fa.equals("داستان متنی")) return "Text story";
@@ -1455,13 +1351,10 @@ public class ExperienceListActivity extends Activity {
         }
         return fa;
     }
-
     // ================================
     // اندازه
     // ================================
-
     private int dp(int value) {
-
         return (int) (
                 value *
                         getResources()
@@ -1469,36 +1362,28 @@ public class ExperienceListActivity extends Activity {
                                 .density
         );
     }
-
     // پالت مرکزی رنگ؛ تمام اجزای این صفحه از ThemeManager پیروی می‌کنند.
     private int pageBackgroundColor() {
         return ThemeManager.getBackgroundColor(this);
     }
-
     private int cardSurfaceColor() {
         return ThemeManager.getSurfaceColor(this);
     }
-
     private int primaryTextColor() {
         return ThemeManager.getTextColor(this);
     }
-
     private int secondaryTextColor() {
         return ThemeManager.getNormalTextColor(this);
     }
-
     private int themeBorderColor() {
         return ThemeManager.getBorderColor(this);
     }
-
     private int themeAccentColor() {
         return ThemeManager.getThemeColor(this);
     }
-
     private boolean isDarkThemePalette() {
         return ThemeManager.isNightMode(this);
     }
-
     private void applyExperienceSystemBars() {
         boolean dark = isDarkThemePalette();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1521,28 +1406,34 @@ public class ExperienceListActivity extends Activity {
             getWindow().getDecorView().setSystemUiVisibility(flags);
         }
     }
-
     @Override
     protected void onResume() {
         super.onResume();
+        if (!profileSyncReceiverRegistered) {
+            IntentFilter filter = new IntentFilter("com.tajro.app.PROFILE_UPDATED");
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(profileSyncReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(profileSyncReceiver, filter);
+            profileSyncReceiverRegistered = true;
+        }
+        // اگر صفحه حساب هنگام توقف این Activity نام/عکس را تغییر داده باشد،
+        // با بازگشت کاربر همه پروفایل‌های حاضر در فید دوباره از سرور خوانده می‌شوند.
+        for (String activeUserId : new ArrayList<>(activeProfileTargets.keySet())) {
+            refreshUserProfileTargets(activeUserId);
+        }
         int currentThemeColor = ThemeManager.getThemeColor(this);
 boolean currentNightMode = ThemeManager.isNightMode(this);
-
 if (appliedThemeColor != currentThemeColor ||
         appliedNightMode != currentNightMode) {
     recreate();
   } 
 }
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         appliedThemeColor = ThemeManager.getThemeColor(this);
         appliedNightMode = ThemeManager.isNightMode(this);
         applyExperienceSystemBars();
-
         auth = FirebaseAuth.getInstance();
-
         // صفحه تجربه‌ها فقط برای کاربران واردشده قابل دسترسی است.
         if (auth.getCurrentUser() == null) {
             Intent intent = new Intent(ExperienceListActivity.this, AccountActivity.class);
@@ -1553,20 +1444,16 @@ if (appliedThemeColor != currentThemeColor ||
             finish();
             return;
         }
-
         db = FirebaseFirestore.getInstance();
-
         // نوار بالایی ثابت؛ فقط این بخش هنگام پیمایش در جای خود می‌ماند.
         LinearLayout pageRoot = new LinearLayout(this);
         pageRoot.setOrientation(LinearLayout.VERTICAL);
         pageRoot.setBackgroundColor(pageBackgroundColor());
-
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         header.setPadding(dp(12), dp(5), dp(12), dp(5));
-
         GradientDrawable headerBackground = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 new int[]{
@@ -1578,12 +1465,10 @@ if (appliedThemeColor != currentThemeColor ||
         headerBackground.setStroke(dp(1), Color.rgb(190, 159, 82));
         header.setBackground(headerBackground);
         header.setElevation(dp(3));
-
         LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(62));
         headerParams.setMargins(dp(12), dp(8), dp(12), dp(2));
         pageRoot.addView(header, headerParams);
-
         TextView settingsIcon = new TextView(this);
         settingsIcon.setText("⚙");
         settingsIcon.setTextSize(19);
@@ -1597,7 +1482,6 @@ if (appliedThemeColor != currentThemeColor ||
         settingsIcon.setContentDescription(text("تنظیمات"));
         header.addView(settingsIcon, new LinearLayout.LayoutParams(dp(42), dp(42)));
         settingsIcon.setOnClickListener(v -> showExperienceSettingsPanel());
-
         TextView title = new TextView(this);
         title.setText(text("تجربه‌ها"));
         title.setTextSize(21);
@@ -1608,7 +1492,6 @@ if (appliedThemeColor != currentThemeColor ||
         title.setLetterSpacing(0.01f);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-
         TextView chatIcon = new TextView(this);
         chatIcon.setText("💬");
         chatIcon.setTextSize(18);
@@ -1625,14 +1508,12 @@ if (appliedThemeColor != currentThemeColor ||
             Intent chatIntent = new Intent(ExperienceListActivity.this, ChatActivity.class);
             startActivity(chatIntent);
         });
-
         // سربرگ محتوایی فید (انتشار، استوری، دوستان و پروفایل) به‌عنوان آیتم اول RecyclerView.
         // خود پست‌ها جداگانه و به‌شکل بازیافت‌پذیر نمایش داده می‌شوند.
         layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(dp(14), dp(10), dp(14), dp(12));
         layout.setBackgroundColor(pageBackgroundColor());
-
         layout.addView(buildPublishEntryButton());
         layout.addView(buildSectionHeading(text("داستان‌ها"), "✨"));
         HorizontalScrollView storiesScroller = new HorizontalScrollView(this);
@@ -1647,7 +1528,6 @@ if (appliedThemeColor != currentThemeColor ||
         storiesLayout.setClipChildren(false);
         storiesScroller.addView(storiesLayout);
         layout.addView(storiesScroller);
-
         layout.addView(buildSectionHeading("دوستان", "👥"));
         HorizontalScrollView friendsScroller = new HorizontalScrollView(this);
         friendsScroller.setHorizontalScrollBarEnabled(false);
@@ -1657,7 +1537,6 @@ if (appliedThemeColor != currentThemeColor ||
         friendsScroller.addView(friendsLayout);
         layout.addView(friendsScroller);
         layout.addView(buildMyProfileHeader());
-
         pullRefreshIndicator = new TextView(this);
         pullRefreshIndicator.setText(text("↓ برای تازه‌سازی، صفحه را پایین بکشید"));
         pullRefreshIndicator.setTextSize(13);
@@ -1668,7 +1547,6 @@ if (appliedThemeColor != currentThemeColor ||
         layout.addView(pullRefreshIndicator, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         feedHeaderView = layout;
-
         feedRecyclerView = new RecyclerView(this);
         feedRecyclerView.setLayoutManager(new LinearLayoutManager(this));
         feedRecyclerView.setHasFixedSize(false);
@@ -1680,7 +1558,6 @@ if (appliedThemeColor != currentThemeColor ||
         feedRecyclerView.setAdapter(feedAdapter);
         pageRoot.addView(feedRecyclerView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
         // بارگذاری خودکار صفحه بعدی بر اساس آخرین آیتم قابل مشاهده در RecyclerView.
         feedRecyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
@@ -1696,7 +1573,6 @@ if (appliedThemeColor != currentThemeColor ||
                         loadMoreExperiences();
                     }
                 }
-
                 VideoView playingVideo = activeExperienceVideo;
                 if (playingVideo != null && playingVideo.isPlaying()
                         && !isExperienceVideoMostlyVisible(playingVideo)) {
@@ -1705,9 +1581,7 @@ if (appliedThemeColor != currentThemeColor ||
                 tryAutoStartFirstVisibleExperienceVideo();
             }
         });
-
         setContentView(pageRoot);
-
         // Pull-to-refresh با حفظ رفتار قبلی، بر اساس موقعیت RecyclerView.
         feedRecyclerView.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
@@ -1742,19 +1616,16 @@ if (appliedThemeColor != currentThemeColor ||
             }
             return false;
         });
-
         loadExperiences();
         loadStories();
         loadFriends();
     }
-
     // پنل تنظیمات سبک که بدون ترک صفحه تجربه‌ها باز می‌شود.
     private void showExperienceSettingsPanel() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(14), dp(14), dp(14), dp(10));
         panel.setBackgroundColor(cardSurfaceColor());
-
         TextView heading = new TextView(this);
         heading.setText("⚙  " + text("تنظیمات تجربه‌ها"));
         heading.setTextSize(17);
@@ -1763,15 +1634,12 @@ if (appliedThemeColor != currentThemeColor ||
         heading.setGravity(Gravity.CENTER_VERTICAL);
         heading.setPadding(dp(4), dp(2), dp(4), dp(9));
         panel.addView(heading, new LinearLayout.LayoutParams(-1, -2));
-
         AlertDialog settingsDialog = new AlertDialog.Builder(this).setView(panel).create();
-
         View refreshItem = createSettingsPanelItem("⟳", text("تازه‌سازی تجربه‌ها"),
                 text("بارگذاری دوباره پست‌ها، داستان‌ها و دوستان"));
         LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(-1, dp(60));
         refreshParams.bottomMargin = dp(10);
         panel.addView(refreshItem, refreshParams);
-
         View savedItem = createSettingsPanelItem("🔖", text("تجربه‌های ذخیره‌شده"),
                 text("مشاهده تجربه‌هایی که برای بعد ذخیره کرده‌اید"));
         LinearLayout.LayoutParams savedParams = new LinearLayout.LayoutParams(-1, dp(60));
@@ -1781,7 +1649,6 @@ if (appliedThemeColor != currentThemeColor ||
             settingsDialog.dismiss();
             showSavedExperiences();
         });
-
         refreshItem.setOnClickListener(v -> {
             settingsDialog.dismiss();
             if (!refreshBatchActive) {
@@ -1793,7 +1660,6 @@ if (appliedThemeColor != currentThemeColor ||
                 refreshAllSections();
             }
         });
-
         // پروفایل از این پنل حذف شده؛ دسترسی آن در خود صفحه تجربه‌ها موجود است.
         View accountItem = createSettingsPanelItem("⚙", text("حساب و تنظیمات حساب"),
                 text("مدیریت اطلاعات، ورود و تنظیمات حساب کاربری"));
@@ -1802,7 +1668,6 @@ if (appliedThemeColor != currentThemeColor ||
             settingsDialog.dismiss();
             startActivity(new Intent(ExperienceListActivity.this, AccountActivity.class));
         });
-
         settingsDialog.setButton(AlertDialog.BUTTON_NEGATIVE, text("بستن"),
                 (dialog, which) -> dialog.dismiss());
         settingsDialog.show();
@@ -1813,7 +1678,6 @@ if (appliedThemeColor != currentThemeColor ||
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
     }
-
     private View createSettingsPanelItem(String icon, String title, String subtitle) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1828,7 +1692,6 @@ if (appliedThemeColor != currentThemeColor ||
         row.setElevation(dp(1));
         row.setClickable(true);
         row.setFocusable(true);
-
         TextView iconView = new TextView(this);
         iconView.setText(icon);
         iconView.setTextSize(19);
@@ -1840,7 +1703,6 @@ if (appliedThemeColor != currentThemeColor ||
         iconBg.setCornerRadius(dp(11));
         iconView.setBackground(iconBg);
         row.addView(iconView, new LinearLayout.LayoutParams(dp(38), dp(38)));
-
         LinearLayout labels = new LinearLayout(this);
         labels.setOrientation(LinearLayout.VERTICAL);
         labels.setPadding(dp(8), 0, 0, 0);
@@ -1866,7 +1728,6 @@ if (appliedThemeColor != currentThemeColor ||
         row.addView(arrow, new LinearLayout.LayoutParams(dp(26), dp(42)));
         return row;
     }
-
     private View buildSectionHeading(String titleText, String emoji) {
         LinearLayout heading = new LinearLayout(this);
         heading.setOrientation(LinearLayout.HORIZONTAL);
@@ -1888,7 +1749,6 @@ if (appliedThemeColor != currentThemeColor ||
         }
         return heading;
     }
-
     private void refreshAllSections() {
         if (refreshBatchActive) return;
         refreshBatchActive = true;
@@ -1897,7 +1757,6 @@ if (appliedThemeColor != currentThemeColor ||
         loadStories();
         loadFriends();
     }
-
     private void finishRefreshTask() {
         if (!refreshBatchActive) return;
         refreshTasksRemaining--;
@@ -1907,7 +1766,6 @@ if (appliedThemeColor != currentThemeColor ||
             if (pullRefreshIndicator != null) pullRefreshIndicator.setVisibility(View.GONE);
         }
     }
-
     private void loadStories() {
         if (storiesLayout == null) return;
         storiesLayout.removeAllViews();
@@ -1948,20 +1806,17 @@ if (appliedThemeColor != currentThemeColor ||
                             .addOnFailureListener(e -> finishRefreshTask());
                 });
     }
-
     private void addStoryCreateTile() {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
         tile.setPadding(dp(4), dp(4), dp(4), dp(4));
-
         FrameLayout circleFrame = new FrameLayout(this);
         GradientDrawable ring = new GradientDrawable();
         ring.setColor(cardSurfaceColor());
         ring.setShape(GradientDrawable.OVAL);
         ring.setStroke(dp(3), Color.rgb(24, 142, 155));
         circleFrame.setBackground(ring);
-
         TextView plus = new TextView(this);
         plus.setText("＋");
         plus.setTextSize(34);
@@ -1970,7 +1825,6 @@ if (appliedThemeColor != currentThemeColor ||
         circleFrame.addView(plus, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-
         TextView plusBadge = new TextView(this);
         plusBadge.setText("+");
         plusBadge.setTextSize(13);
@@ -1984,7 +1838,6 @@ if (appliedThemeColor != currentThemeColor ||
         FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
                 dp(23), dp(23), Gravity.BOTTOM | Gravity.RIGHT);
         circleFrame.addView(plusBadge, badgeParams);
-
         tile.addView(circleFrame, new LinearLayout.LayoutParams(dp(68), dp(68)));
         TextView label = new TextView(this);
         label.setText(text("داستان من"));
@@ -1993,13 +1846,11 @@ if (appliedThemeColor != currentThemeColor ||
         label.setGravity(Gravity.CENTER);
         label.setMaxLines(1);
         tile.addView(label);
-
         tile.setOnClickListener(v -> showCreateStoryDialog());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(80), dp(94));
         lp.setMargins(dp(3), 0, dp(3), 0);
         storiesLayout.addView(tile, lp);
     }
-
     private void addStoryTile(DocumentSnapshot story) {
         String uid = story.getString("userId");
         String storyText = firstNonEmpty(story.getString("text"),
@@ -2008,7 +1859,6 @@ if (appliedThemeColor != currentThemeColor ||
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
         tile.setPadding(dp(4), dp(4), dp(4), dp(4));
-
         FrameLayout avatarFrame = new FrameLayout(this);
         GradientDrawable ring = new GradientDrawable();
         ring.setColor(cardSurfaceColor());
@@ -2036,7 +1886,6 @@ if (appliedThemeColor != currentThemeColor ||
         dotParams.setMargins(0, 0, dp(1), dp(1));
         avatarFrame.addView(onlineDot, dotParams);
         tile.addView(avatarFrame, new LinearLayout.LayoutParams(dp(68), dp(68)));
-
         TextView authorName = new TextView(this);
         authorName.setText(text("کاربر"));
         authorName.setTextColor(primaryTextColor());
@@ -2061,13 +1910,11 @@ if (appliedThemeColor != currentThemeColor ||
             });
         }
     }
-
     private View makeOnlineDot(boolean online) {
         View dot = new View(this);
         setOnlineDot(dot, online);
         return dot;
     }
-
     private void setOnlineDot(View dot, boolean online) {
         GradientDrawable shape = new GradientDrawable();
         shape.setShape(GradientDrawable.OVAL);
@@ -2075,7 +1922,6 @@ if (appliedThemeColor != currentThemeColor ||
         shape.setStroke(dp(2), Color.WHITE);
         dot.setBackground(shape);
     }
-
     private void showCreateStoryDialog() {
         final String[] choices = {
                 text("داستان متنی"),
@@ -2094,7 +1940,6 @@ if (appliedThemeColor != currentThemeColor ||
                 .setNegativeButton(text("لغو"), null)
                 .show();
     }
-
     private void showTextStoryComposer() {
         EditText input = new EditText(this);
         input.setHint(text("داستان کوتاه خود را بنویسید..."));
@@ -2115,7 +1960,6 @@ if (appliedThemeColor != currentThemeColor ||
                     publishTextStory(value);
                 }).show();
     }
-
     private void openStoryMediaPicker(String type) {
         selectedStoryMediaType = type;
         Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
@@ -2129,7 +1973,6 @@ if (appliedThemeColor != currentThemeColor ||
             Toast.makeText(this, text("باز کردن گالری ممکن نشد"), Toast.LENGTH_SHORT).show();
         }
     }
-
     private void showStoryMediaCaptionDialog(Uri uri, String mediaType) {
         EditText caption = new EditText(this);
         caption.setHint(text("توضیح کوتاه (اختیاری)"));
@@ -2144,7 +1987,6 @@ if (appliedThemeColor != currentThemeColor ||
                         publishMediaStory(uri, mediaType, caption.getText().toString().trim()))
                 .show();
     }
-
     private void publishMediaStory(Uri uri, String mediaType, String caption) {
         showOperationProgress(text("در حال آماده‌سازی و انتشار داستان…"));
         FirebaseUser user = auth.getCurrentUser();
@@ -2176,7 +2018,6 @@ if (appliedThemeColor != currentThemeColor ||
             });
         }
     }
-
     /** جزئیات دقیق خطای Firestore را برای عیب‌یابی ثبت و نمایش می‌دهد. */
     private String describeFirestoreFailure(String operation, Exception error) {
         String details = error == null || error.getMessage() == null
@@ -2192,7 +2033,6 @@ if (appliedThemeColor != currentThemeColor ||
         Log.e("ExperiencePublish", operation + " failed: " + details, error);
         return details;
     }
-
     private void saveMediaStory(String uid, String caption, String mediaType,
                                 String mediaUrl, String videoPath, long size, int duration) {
         Map<String, Object> story = new HashMap<>();
@@ -2225,12 +2065,10 @@ if (appliedThemeColor != currentThemeColor ||
                             Toast.LENGTH_LONG).show();
                 });
     }
-
     private interface VideoUploadCallback {
         void onSuccess(String publicUrl, String path, long size, int durationSeconds);
         void onError(String error);
     }
-
     private void uploadStoryVideo(Uri uri, VideoUploadCallback callback) {
         FirebaseUser user = auth.getCurrentUser();
         String selectedMime = getContentResolver().getType(uri);
@@ -2242,7 +2080,6 @@ if (appliedThemeColor != currentThemeColor ||
             callback.onError(text("برای انتشار داستان ابتدا وارد حساب شوید."));
             return;
         }
-
         long fileSize = -1;
         try (android.database.Cursor cursor = getContentResolver().query(
                 uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
@@ -2251,12 +2088,10 @@ if (appliedThemeColor != currentThemeColor ||
                 if (index >= 0 && !cursor.isNull(index)) fileSize = cursor.getLong(index);
             }
         } catch (Exception ignored) { }
-
         if (fileSize <= 0 || fileSize > MAX_STORY_VIDEO_BYTES) {
             callback.onError(text("حجم ویدیو باید حداکثر ۲۰ مگابایت باشد."));
             return;
         }
-
         int durationSeconds;
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
@@ -2271,12 +2106,10 @@ if (appliedThemeColor != currentThemeColor ||
         } finally {
             try { retriever.release(); } catch (Exception ignored) { }
         }
-
         if (durationSeconds <= 0 || durationSeconds > MAX_STORY_VIDEO_SECONDS) {
             callback.onError(text("مدت ویدیو باید حداکثر ۶۰ ثانیه باشد."));
             return;
         }
-
         final long checkedSize = fileSize;
         final int checkedDuration = durationSeconds;
         user.getIdToken(false).addOnSuccessListener(tokenResult -> {
@@ -2292,7 +2125,6 @@ if (appliedThemeColor != currentThemeColor ||
                     request.put("mimeType", "video/mp4");
                     request.put("fileSize", checkedSize);
                     request.put("durationSeconds", checkedDuration);
-
                     URL functionUrl = new URL(VIDEO_UPLOAD_FUNCTION);
                     connection = (HttpURLConnection) functionUrl.openConnection();
                     connection.setRequestMethod("POST");
@@ -2320,14 +2152,12 @@ if (appliedThemeColor != currentThemeColor ||
                     if (code < 200 || code >= 300 || !result.optBoolean("success", false)) {
                         throw new Exception(result.optString("error", "ساخت لینک آپلود ناموفق بود"));
                     }
-
                     String signedUrl = result.optString("uploadUrl", "");
                     String path = result.optString("path", "");
                     String token = result.optString("token", "");
                     if (signedUrl.isEmpty() || path.isEmpty() || token.isEmpty()) {
                         throw new Exception("اطلاعات لینک آپلود ناقص است");
                     }
-
                     HttpURLConnection upload = (HttpURLConnection) new URL(signedUrl).openConnection();
                     upload.setRequestMethod("PUT");
                     upload.setDoOutput(true);
@@ -2357,7 +2187,6 @@ if (appliedThemeColor != currentThemeColor ||
                         throw new Exception("بارگذاری ویدیو ناموفق بود (HTTP " + uploadCode + ")");
                     }
                     upload.disconnect();
-
                     // باکت خصوصی است؛ URL عمومی نساز. برای پخش، لینک موقت از Edge Function گرفته می‌شود.
                     runOnUiThread(() ->
                             callback.onSuccess("", path, checkedSize, checkedDuration));
@@ -2370,14 +2199,12 @@ if (appliedThemeColor != currentThemeColor ||
             }).start();
         }).addOnFailureListener(e -> callback.onError(text("دریافت توکن Firebase ناموفق بود")));
     }
-
     /** دریافت لینک موقت برای فایل ویدیویی خصوصی؛ فایل دوباره آپلود نمی‌شود. */
     private void loadPrivateExperienceVideo(String videoPath, VideoView videoView) {
         if (videoPath == null || videoPath.trim().isEmpty()) {
             Toast.makeText(this, text("مسیر ویدیو در اطلاعات پست موجود نیست."), Toast.LENGTH_LONG).show();
             return;
         }
-
         // اگر ویدیو قبلاً کامل دیده/دریافت شده باشد، بدون اینترنت و بدون لینک موقت پخش می‌شود.
         File offlineVideo = getCachedPrivateVideo(videoPath);
         if (offlineVideo != null) {
@@ -2389,13 +2216,11 @@ if (appliedThemeColor != currentThemeColor ||
             });
             return;
         }
-
         FirebaseUser currentUser = auth.getCurrentUser();
         if (currentUser == null) {
             Toast.makeText(this, text("برای دیدن ویدیو وارد حساب شوید."), Toast.LENGTH_LONG).show();
             return;
         }
-
         currentUser.getIdToken(false).addOnSuccessListener(tokenResult -> {
             String idToken = tokenResult.getToken();
             if (idToken == null || idToken.trim().isEmpty()) {
@@ -2462,14 +2287,12 @@ if (appliedThemeColor != currentThemeColor ||
         }).addOnFailureListener(e -> Toast.makeText(this,
                 text("دریافت توکن Firebase ناموفق بود."), Toast.LENGTH_LONG).show());
     }
-
     private void publishTextStory(String value) {
         FirebaseUser user = auth.getCurrentUser();
         if (user == null) {
             Toast.makeText(this, text("برای انتشار داستان ابتدا وارد حساب شوید."), Toast.LENGTH_SHORT).show();
             return;
         }
-
         String cleanText = value == null ? "" : value.trim();
         if (cleanText.isEmpty()) {
             Toast.makeText(this, text("متن داستان خالی است."), Toast.LENGTH_SHORT).show();
@@ -2479,7 +2302,6 @@ if (appliedThemeColor != currentThemeColor ||
             Toast.makeText(this, text("حداکثر طول داستان ۲۰۰۰ حرف است."), Toast.LENGTH_SHORT).show();
             return;
         }
-
         Map<String, Object> story = new HashMap<>();
         story.put("userId", user.getUid());
         story.put("text", cleanText);
@@ -2490,7 +2312,6 @@ if (appliedThemeColor != currentThemeColor ||
         long safeExpiryMillis = Timestamp.now().toDate().getTime() + 23L * 60L * 60L * 1000L + 50L * 60L * 1000L;
         story.put("createdAt", FieldValue.serverTimestamp());
         story.put("expiresAt", new Timestamp(new Date(safeExpiryMillis)));
-
         showOperationProgress(text("در حال انتشار داستان…"));
         db.collection("stories").add(story)
                 .addOnSuccessListener(ref -> {
@@ -2504,7 +2325,6 @@ if (appliedThemeColor != currentThemeColor ||
                     Toast.makeText(this, text("انتشار داستان ناموفق بود: ") + e.getMessage(), Toast.LENGTH_LONG).show();
                 });
     }
-
     private void showStory(DocumentSnapshot story) {
         Timestamp expiry = story.getTimestamp("expiresAt");
         if (expiry == null || !expiry.toDate().after(new Date())) {
@@ -2512,7 +2332,6 @@ if (appliedThemeColor != currentThemeColor ||
             loadStories();
             return;
         }
-
         String uid = story.getString("userId");
         final String storyOwner = uid == null ? "" : uid;
         String body = firstNonEmpty(story.getString("text"), "");
@@ -2520,21 +2339,18 @@ if (appliedThemeColor != currentThemeColor ||
         String mediaUrl = firstNonEmpty(story.getString("mediaUrl"), "");
         String videoPath = firstNonEmpty(story.getString("videoPath"), "");
         String myId = auth.getCurrentUser() == null ? "" : auth.getCurrentUser().getUid();
-
         LinearLayout viewer = new LinearLayout(this);
         viewer.setOrientation(LinearLayout.VERTICAL);
         viewer.setGravity(Gravity.CENTER);
         // حاشیه داخلی اضافی حذف می‌شود تا رسانه فضای مفید پنجره را بگیرد.
         viewer.setPadding(0, 0, 0, 0);
         viewer.setBackgroundColor(Color.rgb(18, 24, 32));
-
         boolean hasMedia = ("image".equals(mediaType) && !mediaUrl.isEmpty())
                 || ("video".equals(mediaType) && (!videoPath.isEmpty() || !mediaUrl.isEmpty()));
         FrameLayout mediaFrame = new FrameLayout(this);
         LinearLayout.LayoutParams mediaFrameParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(390));
         mediaFrameParams.bottomMargin = 0;
-
         if ("image".equals(mediaType) && !mediaUrl.isEmpty()) {
             ImageView image = new ImageView(this);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -2570,7 +2386,6 @@ if (appliedThemeColor != currentThemeColor ||
                 video.setVideoURI(Uri.parse(mediaUrl)); // سازگاری با داستان‌های قدیمی
             }
         }
-
         // نوار واکنش‌ها در سمت راست رسانه؛ عددها زنده از Firestore به‌روز می‌شوند.
         LinearLayout reactionRail = new LinearLayout(this);
         reactionRail.setOrientation(LinearLayout.VERTICAL);
@@ -2584,7 +2399,6 @@ if (appliedThemeColor != currentThemeColor ||
                 dp(58), ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         railParams.setMargins(0, 0, dp(7), 0);
-
         String[] reactionTypes = {"heart", "like", "sad"};
         String[] reactionEmojis = {"❤️", "👍", "😥"};
         Map<String, TextView> reactionCountViews = new HashMap<>();
@@ -2594,7 +2408,6 @@ if (appliedThemeColor != currentThemeColor ||
             reactionItem.setOrientation(LinearLayout.VERTICAL);
             reactionItem.setGravity(Gravity.CENTER);
             reactionItem.setPadding(0, dp(4), 0, dp(4));
-
             TextView emoji = new TextView(this);
             emoji.setText(reactionEmojis[i]);
             emoji.setTextSize(19);
@@ -2602,7 +2415,6 @@ if (appliedThemeColor != currentThemeColor ||
             emoji.setContentDescription(text(type.equals("heart") ? "قلب" : type.equals("like") ? "لایک" : "همدردی"));
             emoji.setOnClickListener(v -> sendStoryReaction(story, type));
             reactionItem.addView(emoji, new LinearLayout.LayoutParams(dp(42), dp(29)));
-
             TextView count = new TextView(this);
             count.setText("0");
             count.setTextColor(Color.WHITE);
@@ -2613,7 +2425,6 @@ if (appliedThemeColor != currentThemeColor ||
             reactionItem.addView(count, new LinearLayout.LayoutParams(dp(42), dp(19)));
             reactionRail.addView(reactionItem);
         }
-
         TextView totalReactions = new TextView(this);
         totalReactions.setText("👥\n0");
         totalReactions.setTextColor(Color.WHITE);
@@ -2630,7 +2441,6 @@ if (appliedThemeColor != currentThemeColor ||
             viewer.addView(reactionRail, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-
         // برای داستان رسانه‌ای بدون توضیح، TextView خالی ساخته نمی‌شود؛
         // این View قبلاً فضای خالی غیرضروری زیر عکس/ویدیو ایجاد می‌کرد.
         if (!body.trim().isEmpty()) {
@@ -2643,17 +2453,14 @@ if (appliedThemeColor != currentThemeColor ||
             viewer.addView(caption, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(text("داستان"))
                 .setView(viewer)
                 .setPositiveButton(text("بستن"), null);
-
         if (!myId.isEmpty() && myId.equals(storyOwner)) {
             builder.setNeutralButton(text("ویرایش"), (dialog, which) -> editStory(story, body));
             builder.setNegativeButton(text("حذف"), (dialog, which) -> confirmDeleteStory(story));
         }
-
         AlertDialog dialog = builder.create();
         dialog.show();
         // عرض دیالوگ رسانه را صریح تنظیم می‌کنیم تا قاب ویدیو در یک سمت فشرده نشود.
@@ -2687,7 +2494,6 @@ if (appliedThemeColor != currentThemeColor ||
         dialog.setOnDismissListener(d -> {
             if (reactionListener[0] != null) reactionListener[0].remove();
         });
-
         if (!storyOwner.isEmpty()) {
             db.collection("users").document(storyOwner).get().addOnSuccessListener(user -> {
                 String ownerName = firstNonEmpty(user.getString("name"),
@@ -2696,7 +2502,6 @@ if (appliedThemeColor != currentThemeColor ||
             });
         }
     }
-
     private void showStoryReactionList(DocumentReference storyRef, String typeFilter) {
         if (storyRef == null) return;
         LinearLayout root = new LinearLayout(this);
@@ -2715,7 +2520,6 @@ if (appliedThemeColor != currentThemeColor ||
                 .setPositiveButton(text("بستن"), null)
                 .create();
         listDialog.show();
-
         storyRef.collection("reactions").get().addOnSuccessListener(snapshot -> {
             root.removeAllViews();
             int shown = 0;
@@ -2729,7 +2533,6 @@ if (appliedThemeColor != currentThemeColor ||
                     if (type.equals(item.getString("type"))) matching.add(item);
                 }
                 if (matching.isEmpty() && typeFilter != null) continue;
-
                 TextView heading = new TextView(this);
                 heading.setText(emojis[i] + "  " + (type.equals("heart") ? text("قلب‌ها") : type.equals("like") ? text("لایک‌ها") : text("همدردی‌ها")) + "  (" + matching.size() + ")");
                 heading.setTextSize(15);
@@ -2737,7 +2540,6 @@ if (appliedThemeColor != currentThemeColor ||
                 heading.setTextColor(primaryTextColor());
                 heading.setPadding(dp(6), dp(12), dp(6), dp(7));
                 root.addView(heading);
-
                 for (DocumentSnapshot reaction : matching) {
                     shown++;
                     String reactorId = firstNonEmpty(reaction.getString("userId"), reaction.getId());
@@ -2755,7 +2557,6 @@ if (appliedThemeColor != currentThemeColor ||
                     mark.setTextSize(19);
                     row.addView(mark);
                     root.addView(row);
-
                     db.collection("users").document(reactorId).get().addOnSuccessListener(user -> {
                         String name = firstNonEmpty(user.getString("name"), user.getString("displayName"),
                                 user.getString("username"), text("کاربر"));
@@ -2778,7 +2579,6 @@ if (appliedThemeColor != currentThemeColor ||
             root.addView(failed);
         });
     }
-
     private void sendStoryReaction(DocumentSnapshot story, String reactionType) {
         FirebaseUser current = auth.getCurrentUser();
         if (current == null) {
@@ -2800,7 +2600,6 @@ if (appliedThemeColor != currentThemeColor ||
                         text("ارسال واکنش انجام نشد؛ دسترسی داستان را بررسی کنید."),
                         Toast.LENGTH_LONG).show());
     }
-
     private void editStory(DocumentSnapshot story, String oldText) {
         EditText input = new EditText(this);
         input.setText(oldText);
@@ -2822,7 +2621,6 @@ if (appliedThemeColor != currentThemeColor ||
                             .addOnFailureListener(e -> Toast.makeText(this, text("ویرایش داستان ناموفق بود: ") + e.getMessage(), Toast.LENGTH_LONG).show());
                 }).show();
     }
-
     private void confirmDeleteStory(DocumentSnapshot story) {
         new AlertDialog.Builder(this).setTitle(text("حذف داستان"))
                 .setMessage(text("آیا از حذف این داستان مطمئن هستید؟"))
@@ -2835,7 +2633,6 @@ if (appliedThemeColor != currentThemeColor ||
                 })
                 .show();
     }
-
     private void loadFriends() {
         if (friendsLayout == null) return;
         friendsLayout.removeAllViews();
@@ -2862,7 +2659,6 @@ if (appliedThemeColor != currentThemeColor ||
             });
         }
     }
-
     private void displayFriends(Set<String> friendIds) {
         if (friendsLayout == null) return;
         friendsLayout.removeAllViews();
@@ -2923,7 +2719,6 @@ if (appliedThemeColor != currentThemeColor ||
         }
         finishRefreshTask();
     }
-
     // نشانگر چرخشی مشترک برای عملیات انتشار، بارگذاری و حذف
     private void showOperationProgress(String message) {
         dismissOperationProgress();
@@ -2955,7 +2750,6 @@ if (appliedThemeColor != currentThemeColor ||
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
     }
-
     private void dismissOperationProgress() {
         if (activeOperationDialog != null) {
             try { if (activeOperationDialog.isShowing()) activeOperationDialog.dismiss(); }
@@ -2963,7 +2757,6 @@ if (appliedThemeColor != currentThemeColor ||
             activeOperationDialog = null;
         }
     }
-
     // وضعیت آنلاین فقط وقتی سبز می‌شود که پرچم آنلاین و آخرین ضربان تازه باشد.
     private boolean isUserRecentlyOnline(DocumentSnapshot user) {
         if (user == null) return false;
@@ -2977,27 +2770,23 @@ if (appliedThemeColor != currentThemeColor ||
         long age = System.currentTimeMillis() - seen.toDate().getTime();
         return age >= -30000L && age <= 120000L;
     }
-
     // نمایش عکس و نام حساب فعلی در بالای فهرست تجربه‌ها
     private View buildMyProfileHeader() {
         LinearLayout profileCard = new LinearLayout(this);
         profileCard.setOrientation(LinearLayout.HORIZONTAL);
         profileCard.setGravity(Gravity.CENTER_VERTICAL);
         profileCard.setPadding(dp(14), dp(11), dp(14), dp(11));
-
         GradientDrawable cardBackground = new GradientDrawable();
         cardBackground.setColor(cardSurfaceColor());
         cardBackground.setCornerRadius(dp(18));
         cardBackground.setStroke(dp(1), themeBorderColor());
         profileCard.setBackground(cardBackground);
         profileCard.setElevation(dp(2));
-
         LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cardParams.setMargins(0, dp(12), 0, dp(8));
         profileCard.setLayoutParams(cardParams);
-
         ImageView avatar = new ImageView(this);
         avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable avatarBackground = new GradientDrawable();
@@ -3013,12 +2802,10 @@ if (appliedThemeColor != currentThemeColor ||
                 Gravity.BOTTOM | Gravity.RIGHT);
         myAvatarFrame.addView(myOnlineDot, myDotParams);
         profileCard.addView(myAvatarFrame, new LinearLayout.LayoutParams(dp(56), dp(56)));
-
         LinearLayout nameColumn = new LinearLayout(this);
         nameColumn.setOrientation(LinearLayout.VERTICAL);
         nameColumn.setGravity(Gravity.CENTER_VERTICAL);
         nameColumn.setPadding(dp(12), 0, dp(5), 0);
-
         TextView nameView = new TextView(this);
         nameView.setText(text("کاربر"));
         nameView.setTextSize(17);
@@ -3027,56 +2814,46 @@ if (appliedThemeColor != currentThemeColor ||
         nameView.setSingleLine(true);
         nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         nameColumn.addView(nameView);
-
         TextView profileHint = new TextView(this);
         profileHint.setText(text("پروفایل من"));
         profileHint.setTextSize(12);
         profileHint.setTextColor(secondaryTextColor());
         profileHint.setPadding(0, dp(3), 0, 0);
         nameColumn.addView(profileHint);
-
         profileCard.addView(nameColumn, new LinearLayout.LayoutParams(
                 0, dp(58), 1));
-
         FirebaseUser currentUser = auth.getCurrentUser();
         if (currentUser != null) {
             final String uid = currentUser.getUid();
             String fallbackName = firstNonEmpty(
                     currentUser.getDisplayName(),
                     text("کاربر"));
-
             nameView.setText(fallbackName);
-
             View.OnClickListener openFallbackProfile =
                     v -> showPublicProfile(uid, fallbackName, "");
             profileCard.setOnClickListener(openFallbackProfile);
             avatar.setOnClickListener(openFallbackProfile);
             nameView.setOnClickListener(openFallbackProfile);
-
             db.collection("users").document(uid).get()
                     .addOnSuccessListener(userDocument -> {
                         if (!userDocument.exists()) return;
-
                         String name = firstNonEmpty(
                                 userDocument.getString("name"),
                                 userDocument.getString("username"),
                                 userDocument.getString("displayName"),
                                 fallbackName);
-
                         String photoUrl = firstNonEmpty(
                                 userDocument.getString("photoUrl"),
                                 userDocument.getString("profilePhoto"),
                                 userDocument.getString("profilePhotoUrl"),
                                 userDocument.getString("photo"),
                                 "");
-
                         nameView.setText(name);
                         if (!photoUrl.isEmpty()) {
                             loadProfileImage(photoUrl, avatar);
                         }
                         boolean myOnline = isUserRecentlyOnline(userDocument);
                         setOnlineDot(myOnlineDot, myOnline);
-
                         View.OnClickListener openMyProfile =
                                 v -> showPublicProfile(uid, name, photoUrl);
                         profileCard.setOnClickListener(openMyProfile);
@@ -3084,10 +2861,8 @@ if (appliedThemeColor != currentThemeColor ||
                         nameView.setOnClickListener(openMyProfile);
                     });
         }
-
         return profileCard;
     }
-
     // دکمه انتشار جدا از فید؛ فرم فقط هنگام انتخاب کاربر باز می‌شود.
     // دکمه انتشار کوچک و دایره‌ای در سمت راست نوار انتشار.
     private View buildPublishEntryButton() {
@@ -3106,7 +2881,6 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.setMargins(0, 0, 0, dp(10));
         entry.setLayoutParams(params);
-
         TextView action = new TextView(this);
         action.setText("＋");
         action.setTextSize(27);
@@ -3120,7 +2894,6 @@ if (appliedThemeColor != currentThemeColor ||
         action.setBackground(actionBg);
         action.setContentDescription(text("انتشار تجربه"));
         entry.addView(action, new LinearLayout.LayoutParams(dp(46), dp(46)));
-
         TextView prompt = new TextView(this);
         prompt.setText(text("تجربه‌ای برای شریک‌سازی داری؟"));
         prompt.setTextSize(14);
@@ -3128,7 +2901,6 @@ if (appliedThemeColor != currentThemeColor ||
         prompt.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
         prompt.setPadding(dp(12), 0, dp(8), 0);
         entry.addView(prompt, new LinearLayout.LayoutParams(0, dp(46), 1f));
-
         entry.setOnClickListener(v -> {
             LinearLayout form = buildPublishForm();
             AlertDialog dialog = new AlertDialog.Builder(this)
@@ -3140,7 +2912,6 @@ if (appliedThemeColor != currentThemeColor ||
         });
         return entry;
     }
-
     private LinearLayout buildPublishForm() {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
@@ -3156,7 +2927,6 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         formParams.setMargins(0, 0, 0, dp(16));
         form.setLayoutParams(formParams);
-
         TextView formTitle = new TextView(this);
         formTitle.setText(text("✍️ ثبت تجربه جدید"));
         formTitle.setTextSize(19);
@@ -3165,7 +2935,6 @@ if (appliedThemeColor != currentThemeColor ||
         formTitle.setGravity(Gravity.CENTER);
         formTitle.setPadding(0, 0, 0, dp(13));
         form.addView(formTitle);
-
         TextView mediaHint = new TextView(this);
         mediaHint.setText(text("افزودن عکس یا ویدیو به تجربه"));
         mediaHint.setTextSize(12);
@@ -3173,14 +2942,12 @@ if (appliedThemeColor != currentThemeColor ||
         mediaHint.setGravity(Gravity.CENTER);
         mediaHint.setPadding(0, 0, 0, dp(8));
         form.addView(mediaHint);
-
         LinearLayout mediaRow = new LinearLayout(this);
         mediaRow.setOrientation(LinearLayout.HORIZONTAL);
         mediaRow.setGravity(Gravity.CENTER_VERTICAL);
         mediaRow.setWeightSum(2f);
         form.addView(mediaRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
-
         Button chooseImageButton = new Button(this);
         chooseImageButton.setText(text("▧  انتخاب عکس"));
         chooseImageButton.setTextSize(13);
@@ -3191,7 +2958,6 @@ if (appliedThemeColor != currentThemeColor ||
         imageButtonParams.setMargins(0, 0, dp(6), 0);
         mediaRow.addView(chooseImageButton, imageButtonParams);
         chooseImageButton.setOnClickListener(v -> launchExperienceMediaPicker(false));
-
         Button chooseVideoButton = new Button(this);
         chooseVideoButton.setText(text("▶  ویدیو ۶۰ ثانیه‌ای"));
         chooseVideoButton.setTextSize(13);
@@ -3202,7 +2968,6 @@ if (appliedThemeColor != currentThemeColor ||
         videoButtonParams.setMargins(dp(6), 0, 0, 0);
         mediaRow.addView(chooseVideoButton, videoButtonParams);
         chooseVideoButton.setOnClickListener(v -> launchExperienceMediaPicker(true));
-
         imageStatus = new TextView(this);
         imageStatus.setText(text("عکس انتخاب نشده است"));
         imageStatus.setTextSize(12);
@@ -3210,7 +2975,6 @@ if (appliedThemeColor != currentThemeColor ||
         imageStatus.setGravity(Gravity.CENTER);
         imageStatus.setPadding(dp(4), dp(8), dp(4), dp(8));
         form.addView(imageStatus);
-
         imagePreview = new ImageView(this);
         imagePreview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         imagePreview.setVisibility(View.GONE);
@@ -3218,7 +2982,6 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(180));
         previewParams.setMargins(0, 0, 0, dp(10));
         form.addView(imagePreview, previewParams);
-
         experienceTitleField = new EditText(this);
         experienceTitleField.setSingleLine(true);
         experienceTitleField.setTextSize(15);
@@ -3229,7 +2992,6 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
         titleParams.setMargins(0, dp(5), 0, 0);
         form.addView(experienceTitleField, titleParams);
-
         experienceTextField = new EditText(this);
         experienceTextField.setTextSize(15);
         experienceTextField.setGravity(Gravity.TOP | Gravity.RIGHT);
@@ -3241,7 +3003,6 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(125));
         bodyParams.setMargins(0, dp(10), 0, dp(12));
         form.addView(experienceTextField, bodyParams);
-
         publishButton = new Button(this);
         publishButton.setText(text("🚀  انتشار تجربه"));
         publishButton.setTextSize(15);
@@ -3254,7 +3015,6 @@ if (appliedThemeColor != currentThemeColor ||
         publishButton.setOnClickListener(v -> publishFromInlineForm());
         return form;
     }
-
     private void launchExperienceMediaPicker(boolean video) {
         Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -3263,7 +3023,6 @@ if (appliedThemeColor != currentThemeColor ||
         int requestCode = video ? REQUEST_PICK_EXPERIENCE_VIDEO : REQUEST_PICK_EXPERIENCE_IMAGE;
         startActivityForResult(Intent.createChooser(intent, chooserTitle), requestCode);
     }
-
     private GradientDrawable createPublishFieldBackground() {
         GradientDrawable fieldBg = new GradientDrawable();
         fieldBg.setColor(cardSurfaceColor());
@@ -3271,7 +3030,6 @@ if (appliedThemeColor != currentThemeColor ||
         fieldBg.setStroke(dp(1), themeBorderColor());
         return fieldBg;
     }
-
     private void styleMediaChoiceButton(Button button, boolean video) {
         int top = isDarkThemePalette() ? cardSurfaceColor()
                 : (video ? Color.rgb(225, 242, 248) : Color.rgb(239, 247, 250));
@@ -3290,7 +3048,6 @@ if (appliedThemeColor != currentThemeColor ||
         button.setMinHeight(dp(48));
         button.setElevation(dp(1));
     }
-
     private void stylePublishButton(Button button) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
@@ -3302,7 +3059,6 @@ if (appliedThemeColor != currentThemeColor ||
         button.setPadding(dp(14), dp(8), dp(14), dp(8));
         button.setElevation(dp(3));
     }
-
     private void publishFromInlineForm() {
         if (isPublishing) return;
         FirebaseUser user = auth.getCurrentUser();
@@ -3344,7 +3100,6 @@ if (appliedThemeColor != currentThemeColor ||
                     Toast.makeText(this, text("خطا در بررسی تجربه: ") + e.getMessage(), Toast.LENGTH_LONG).show();
                 });
     }
-
     private void publishInlineExperience(FirebaseUser user, String titleText,
                                          String experience, String contentKey) {
         if (selectedVideoUri != null) {
@@ -3378,7 +3133,6 @@ if (appliedThemeColor != currentThemeColor ||
                     null, null, null, 0L, 0);
         }
     }
-
     private void saveInlineExperience(FirebaseUser user, String titleText,
                                       String experience, String contentKey, String imageUrl,
                                       String videoUrl, String videoPath, long mediaSize, int duration) {
@@ -3422,7 +3176,6 @@ if (appliedThemeColor != currentThemeColor ||
                             Toast.LENGTH_LONG).show();
                 });
     }
-
     private void resetPublishButton() {
         dismissOperationProgress();
         isPublishing = false;
@@ -3432,15 +3185,12 @@ if (appliedThemeColor != currentThemeColor ||
             publishButton.setText(text("🚀 انتشار تجربه"));
         }
     }
-
     private interface ImageUploadCallback {
         void onSuccess(String imageUrl);
         void onError(String error);
     }
-
     private void loadExperiences() {
         if (db == null || feedAdapter == null) return;
-
         // هر بار تازه‌سازی یک نسل جدید می‌سازد تا پاسخ دیررس درخواست قبلی فید را خراب نکند.
         final int generation = ++experienceFeedGeneration;
         isLoadingMoreExperiences = false;
@@ -3451,7 +3201,6 @@ if (appliedThemeColor != currentThemeColor ||
         experienceFeedDocuments.clear();
         refreshExperienceFeedAdapter();
         removeLoadMoreExperiencesButton();
-
         db.collection("experiences")
                 .orderBy("timestamp", Query.Direction.DESCENDING)
                 .limit(EXPERIENCE_PAGE_SIZE)
@@ -3465,7 +3214,6 @@ if (appliedThemeColor != currentThemeColor ||
                     loadCachedExperiencesAfterFailure(error, generation);
                 });
     }
-
     // در صورت قطع اینترنت، صفحهٔ اول فقط از داده‌های کش‌شدهٔ همین دستگاه خوانده می‌شود.
     private void loadCachedExperiencesAfterFailure(Exception networkError, int generation) {
         db.collection("experiences")
@@ -3500,11 +3248,9 @@ if (appliedThemeColor != currentThemeColor ||
                     Log.w("ExperiencesOffline", "No cached feed available", cacheError);
                 });
     }
-
     private void loadMoreExperiences() {
         if (isLoadingMoreExperiences || !hasMoreExperiences
                 || lastExperienceDocument == null || db == null) return;
-
         isLoadingMoreExperiences = true;
         refreshExperienceFeedAdapter();
         final int generation = experienceFeedGeneration;
@@ -3512,7 +3258,6 @@ if (appliedThemeColor != currentThemeColor ||
             loadMoreExperiencesButton.setEnabled(false);
             loadMoreExperiencesButton.setText(text("در حال بارگذاری…"));
         }
-
         db.collection("experiences")
                 .orderBy("timestamp", Query.Direction.DESCENDING)
                 .startAfter(lastExperienceDocument)
@@ -3550,7 +3295,6 @@ if (appliedThemeColor != currentThemeColor ||
                             });
                 });
     }
-
     private void displayExperienceSnapshot(
             com.google.firebase.firestore.QuerySnapshot queryDocumentSnapshots,
             boolean append
@@ -3565,18 +3309,15 @@ if (appliedThemeColor != currentThemeColor ||
             experienceFeedDocuments.clear();
             displayedExperienceKeys.clear();
         }
-
         if (queryDocumentSnapshots == null) {
             updateLoadMoreExperiencesButton();
             return;
         }
-
         if (!queryDocumentSnapshots.isEmpty()) {
             lastExperienceDocument = queryDocumentSnapshots.getDocuments()
                     .get(queryDocumentSnapshots.size() - 1);
         }
         hasMoreExperiences = queryDocumentSnapshots.size() >= EXPERIENCE_PAGE_SIZE;
-
         FirebaseUser currentUser = auth.getCurrentUser();
         String currentUserId = currentUser == null ? null : currentUser.getUid();
         int displayedCount = 0;
@@ -3587,7 +3328,6 @@ if (appliedThemeColor != currentThemeColor ||
             experienceFeedDocuments.add(document);
             displayedCount++;
         }
-
         if (displayedExperienceKeys.isEmpty()) {
             if (!append) showEmptyMessage();
         } else if (displayedCount == 0 && append) {
@@ -3596,108 +3336,84 @@ if (appliedThemeColor != currentThemeColor ||
         refreshExperienceFeedAdapter();
         updateLoadMoreExperiencesButton();
     }
-
     private void updateLoadMoreExperiencesButton() {
         if (!hasMoreExperiences || displayedExperienceKeys.isEmpty()) {
             loadMoreExperiencesButton = null;
         }
         refreshExperienceFeedAdapter();
     }
-
     private void removeLoadMoreExperiencesButton() {
         loadMoreExperiencesButton = null;
     }
-
     private void refreshExperienceFeedAdapter() {
         if (feedAdapter != null) feedAdapter.notifyDataSetChanged();
     }
-
     private String getExperienceUniqueKey(
             DocumentSnapshot document
     ) {
-
         String contentKey =
                 document.getString(
                         "contentKey"
                 );
-
         if (contentKey != null &&
                 !contentKey.trim().isEmpty()) {
-
             return contentKey;
         }
-
         String userId =
                 document.getString("userId");
-
         String title =
                 document.getString("title");
-
         String text =
                 document.getString("text");
-
         if (userId == null) {
             userId = "";
         }
-
         if (title == null) {
             title = "";
         }
-
         if (text == null) {
             text = "";
         }
-
         String value =
                 userId +
                         "|" +
                         normalizeText(title) +
                         "|" +
                         normalizeText(text);
-
         return Integer.toHexString(
                 value.hashCode()
         );
     }
-
     private String createContentKey(
             String userId,
             String title,
             String text
     ) {
-
         String value =
                 userId +
                         "|" +
                         normalizeText(title) +
                         "|" +
                         normalizeText(text);
-
         return Integer.toHexString(
                 value.hashCode()
         );
     }
-    
     private void uploadExperienceImage(Uri uri, ImageUploadCallback callback) {
         FirebaseUser user = auth.getCurrentUser();
-
         if (user == null) {
             callback.onError(text("لطفاً ابتدا وارد حساب خود شوید"));
             return;
         }
-
         user.getIdToken(false)
                 .addOnSuccessListener(tokenResult -> {
                     String idToken = tokenResult.getToken();
-
                     if (idToken == null || idToken.isEmpty()) {
                         callback.onError(text("توکن ورود دریافت نشد"));
                         return;
                     }
-
                     new Thread(() -> {
                         HttpURLConnection connection = null;
-
                         try {
                             String mime = getContentResolver().getType(uri);
                             if (mime == null ||
@@ -3706,7 +3422,6 @@ if (appliedThemeColor != currentThemeColor ||
                                     || "image/webp".equals(mime))) {
                                 mime = "image/jpeg";
                             }
-
                             byte[] imageBytes;
                             try (InputStream input =
                                          getContentResolver().openInputStream(uri);
@@ -3715,12 +3430,10 @@ if (appliedThemeColor != currentThemeColor ||
                                 if (input == null) {
                                     throw new Exception(text("فایل عکس قابل خواندن نیست"));
                                 }
-
                                 byte[] chunk = new byte[64 * 1024];
                                 int count;
                                 int total = 0;
                                 final int maxBytes = 4 * 1024 * 1024;
-
                                 while ((count = input.read(chunk)) != -1) {
                                     total += count;
                                     if (total > maxBytes) {
@@ -3731,7 +3444,6 @@ if (appliedThemeColor != currentThemeColor ||
                                 }
                                 imageBytes = buffer.toByteArray();
                             }
-
                             JSONObject requestBody = new JSONObject();
                             requestBody.put(
                                     "imageBase64",
@@ -3741,7 +3453,6 @@ if (appliedThemeColor != currentThemeColor ||
                                     )
                             );
                             requestBody.put("mimeType", mime);
-
                             URL url = new URL(EXPERIENCE_UPLOAD_FUNCTION);
                             connection = (HttpURLConnection) url.openConnection();
                             connection.setRequestMethod("POST");
@@ -3755,19 +3466,16 @@ if (appliedThemeColor != currentThemeColor ||
                             connection.setRequestProperty(
                                     "Content-Type", "application/json; charset=UTF-8");
                             connection.setRequestProperty("Accept", "application/json");
-
                             byte[] body = requestBody.toString().getBytes("UTF-8");
                             try (OutputStream output = connection.getOutputStream()) {
                                 output.write(body);
                                 output.flush();
                             }
-
                             int responseCode = connection.getResponseCode();
                             InputStream responseStream =
                                     responseCode >= 200 && responseCode < 300
                                             ? connection.getInputStream()
                                             : connection.getErrorStream();
-
                             StringBuilder responseText = new StringBuilder();
                             if (responseStream != null) {
                                 try (BufferedReader reader = new BufferedReader(
@@ -3779,10 +3487,8 @@ if (appliedThemeColor != currentThemeColor ||
                                     }
                                 }
                             }
-
                             JSONObject responseJson =
                                     new JSONObject(responseText.toString());
-
                             if (responseCode >= 200 && responseCode < 300
                                     && responseJson.optBoolean("success", false)) {
                                 String imageUrl =
@@ -3797,7 +3503,6 @@ if (appliedThemeColor != currentThemeColor ||
                                         "error", "HTTP " + responseCode);
                                 runOnUiThread(() -> callback.onError(error));
                             }
-
                         } catch (Exception e) {
                             String error = e.getMessage() == null
                                     ? text("خطای ناشناخته در آپلود عکس")
@@ -3813,10 +3518,8 @@ if (appliedThemeColor != currentThemeColor ||
                 .addOnFailureListener(e ->
                         callback.onError(text("دریافت توکن Firebase ناموفق بود")));
     }
-    
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-
         if (requestCode == REQUEST_PICK_STORY_MEDIA
                 && resultCode == RESULT_OK
                 && data != null
@@ -3825,7 +3528,6 @@ if (appliedThemeColor != currentThemeColor ||
             showStoryMediaCaptionDialog(selectedStoryMediaUri, selectedStoryMediaType);
             return;
         }
-
         if (requestCode == REQUEST_PICK_EXPERIENCE_VIDEO
                 && resultCode == RESULT_OK && data != null && data.getData() != null) {
             selectedVideoUri = data.getData();
@@ -3835,7 +3537,6 @@ if (appliedThemeColor != currentThemeColor ||
             imageStatus.setText(text("ویدیو انتخاب شد؛ هنگام انتشار بارگذاری می‌شود"));
             return;
         }
-
         if (requestCode == REQUEST_PICK_EXPERIENCE_IMAGE
                 && resultCode == RESULT_OK
                 && data != null
@@ -3854,15 +3555,12 @@ if (appliedThemeColor != currentThemeColor ||
             }
         }
     }
-    
     private String normalizeText(
             String value
     ) {
-
         if (value == null) {
             return "";
         }
-
         return value
                 .trim()
                 .replaceAll("\\s+", " ")
@@ -3870,28 +3568,24 @@ if (appliedThemeColor != currentThemeColor ||
                         java.util.Locale.ROOT
                 );
     }
-
     private void showEmptyMessage() {
         hasLoadedFirstExperiencePage = true;
         if (experienceFeedDocuments.isEmpty()) {
             refreshExperienceFeedAdapter();
         }
     }
-
     private boolean isExperienceVideoMostlyVisible(View video) {
         if (video == null || video.getHeight() <= 0) return false;
         android.graphics.Rect visibleRect = new android.graphics.Rect();
         return video.getGlobalVisibleRect(visibleRect)
                 && visibleRect.height() >= video.getHeight() * 0.60f;
     }
-
     private void tryAutoStartFirstVisibleExperienceVideo() {
         VideoView candidate = pendingAutoStartExperienceVideo;
         TextView control = pendingAutoStartExperienceVideoControl;
         String key = pendingAutoStartExperienceVideoKey;
         if (firstFeedVideoAutoStarted || candidate == null || control == null
                 || key == null || !isExperienceVideoMostlyVisible(candidate)) return;
-
         firstFeedVideoAutoStarted = true;
         autoStartedExperienceVideos.add(key);
         pendingAutoStartExperienceVideo = null;
@@ -3902,13 +3596,11 @@ if (appliedThemeColor != currentThemeColor ||
             if (candidate.isPlaying()) control.setVisibility(View.GONE);
         }, 1400);
     }
-
     private class ExperienceFeedAdapter extends RecyclerView.Adapter<ExperienceFeedAdapter.FeedViewHolder> {
         private static final int TYPE_HEADER = 0;
         private static final int TYPE_POST = 1;
         private static final int TYPE_EMPTY = 2;
         private static final int TYPE_FOOTER = 3;
-
         class FeedViewHolder extends RecyclerView.ViewHolder {
             final FrameLayout container;
             String boundKey;
@@ -3917,7 +3609,6 @@ if (appliedThemeColor != currentThemeColor ||
                 container = itemView;
             }
         }
-
         @Override
         public int getItemViewType(int position) {
             if (position == 0) return TYPE_HEADER;
@@ -3926,7 +3617,6 @@ if (appliedThemeColor != currentThemeColor ||
             if (position <= postCount) return TYPE_POST;
             return TYPE_FOOTER;
         }
-
         @Override
         public FeedViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
             FrameLayout container = new FrameLayout(ExperienceListActivity.this);
@@ -3934,7 +3624,6 @@ if (appliedThemeColor != currentThemeColor ||
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return new FeedViewHolder(container);
         }
-
         @Override
         public void onBindViewHolder(FeedViewHolder holder, int position) {
             int type = getItemViewType(position);
@@ -3950,7 +3639,6 @@ if (appliedThemeColor != currentThemeColor ||
                 }
                 return;
             }
-
             if (type == TYPE_POST) {
                 DocumentSnapshot document = experienceFeedDocuments.get(position - 1);
                 String key = getExperienceUniqueKey(document) + "|"
@@ -3969,7 +3657,6 @@ if (appliedThemeColor != currentThemeColor ||
                 }
                 return;
             }
-
             releaseHolderVideo(holder);
             holder.container.removeAllViews();
             if (type == TYPE_EMPTY) {
@@ -3998,7 +3685,6 @@ if (appliedThemeColor != currentThemeColor ||
                 holder.boundKey = "__footer__";
             }
         }
-
         @Override
         public int getItemCount() {
             int count = 1 + experienceFeedDocuments.size();
@@ -4008,7 +3694,6 @@ if (appliedThemeColor != currentThemeColor ||
             if (hasMoreExperiences) return count + 1;
             return count;
         }
-
         private void releaseHolderVideo(FeedViewHolder holder) {
             if (activeExperienceVideo != null && isDescendantOf(holder.container, activeExperienceVideo)) {
                 stopActiveExperienceVideo();
@@ -4020,14 +3705,12 @@ if (appliedThemeColor != currentThemeColor ||
                 pendingAutoStartExperienceVideoKey = null;
             }
         }
-
         @Override
         public void onViewRecycled(FeedViewHolder holder) {
             releaseHolderVideo(holder);
             super.onViewRecycled(holder);
         }
     }
-
     private boolean isDescendantOf(ViewGroup parent, View child) {
         View current = child;
         while (current != null) {
@@ -4037,186 +3720,138 @@ if (appliedThemeColor != currentThemeColor ||
         }
         return false;
     }
-
     // =========================================================
     // کارت حرفه‌ای تجربه
     // =========================================================
-
     private View createExperienceCard(
             DocumentSnapshot document,
             String currentUserId
     ) {
-
         String experienceTitle =
                 document.getString("title");
-
         String experienceText =
                 document.getString("text");
-
         String userId =
                 document.getString("userId");
-
         if (experienceTitle == null ||
                 experienceTitle.trim().isEmpty()) {
-
             experienceTitle =
                     text("بدون عنوان");
         }
-
         if (experienceText == null) {
             experienceText = "";
         }
-
         String experienceImageUrl = document.getString("imageUrl");
         if (experienceImageUrl == null || experienceImageUrl.trim().isEmpty()) {
             experienceImageUrl = document.getString("photoUrl");
         }
-
         String documentId =
                 document.getId();
-
         // =====================================================
         // کارت اصلی
         // =====================================================
-
         LinearLayout card =
                 new LinearLayout(this);
-
         card.setOrientation(
                 LinearLayout.VERTICAL
         );
-
         card.setPadding(
                 dp(12),
                 dp(11),
                 dp(12),
                 dp(8)
         );
-
         GradientDrawable cardBackground =
                 new GradientDrawable();
-
         cardBackground.setColor(cardSurfaceColor());
-
         cardBackground.setCornerRadius(
                 dp(16)
         );
-
         cardBackground.setStroke(dp(1), themeBorderColor());
-
         card.setBackground(
                 cardBackground
         );
-
         card.setElevation(
                 dp(3)
         );
-
         LinearLayout.LayoutParams cardParams =
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-
         cardParams.setMargins(
                 dp(1),
                 dp(2),
                 dp(1),
                 dp(10)
         );
-
         card.setLayoutParams(cardParams);
-
         // =====================================================
         // ردیف پروفایل
         // =====================================================
-
         LinearLayout authorRow =
                 new LinearLayout(this);
-
         authorRow.setOrientation(
                 LinearLayout.HORIZONTAL
         );
-
         authorRow.setGravity(
                 Gravity.CENTER_VERTICAL
         );
-
         authorRow.setPadding(
                 dp(2),
                 dp(1),
                 dp(2),
                 dp(8)
         );
-
         // =====================================================
         // عکس پروفایل دایره‌ای
         // =====================================================
-
         ImageView profileImage =
                 new ImageView(this);
-
         profileImage.setScaleType(
                 ImageView.ScaleType.CENTER_CROP
         );
-
         GradientDrawable imageBackground =
                 new GradientDrawable();
-
         imageBackground.setColor(cardSurfaceColor());
-
         imageBackground.setShape(
                 GradientDrawable.OVAL
         );
-
         imageBackground.setStroke(dp(2), themeBorderColor());
-
         profileImage.setBackground(
                 imageBackground
         );
-
         // باعث می‌شود خود تصویر نیز داخل دایره بریده شود
         profileImage.setClipToOutline(true);
-
         // =====================================================
         // نام کاربر
         // =====================================================
-
         TextView authorName =
                 new TextView(this);
-
         authorName.setText(
                 text("کاربر")
         );
-
         authorName.setTextSize(16);
-
         authorName.setTextColor(primaryTextColor());
-
         authorName.setTypeface(
                 Typeface.create(
                         "sans-serif-medium",
                         Typeface.BOLD
                 )
         );
-
         authorName.setGravity(
                 Gravity.CENTER_VERTICAL
         );
-
         authorName.setSingleLine(true);
-
         authorName.setEllipsize(
                 android.text.TextUtils.TruncateAt.END
         );
-
         authorName.setPadding(
                 dp(11),
                 0,
                 dp(4),
                 0
         );
-
         FrameLayout postAvatarFrame = new FrameLayout(this);
         postAvatarFrame.addView(profileImage, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
         View postOnlineDot = makeOnlineDot(false);
@@ -4224,7 +3859,6 @@ if (appliedThemeColor != currentThemeColor ||
         postDotParams.setMargins(0, 0, 0, 0);
         postAvatarFrame.addView(postOnlineDot, postDotParams);
         authorRow.addView(postAvatarFrame, new LinearLayout.LayoutParams(dp(46), dp(46)));
-
         authorRow.addView(
                 authorName,
                 new LinearLayout.LayoutParams(
@@ -4233,16 +3867,12 @@ if (appliedThemeColor != currentThemeColor ||
                         1
                 )
         );
-
         card.addView(authorRow);
-
         // =====================================================
         // گرفتن نام و عکس واقعی پروفایل
         // =====================================================
-
         if (userId != null &&
                 !userId.trim().isEmpty()) {
-
             loadUserProfile(
                     userId,
                     authorName,
@@ -4254,16 +3884,12 @@ if (appliedThemeColor != currentThemeColor ||
                 setOnlineDot(postOnlineDot, online);
             });
         }
-
         // =====================================================
         // خط ظریف زیر مشخصات کاربر
         // =====================================================
-
         View separator =
                 new View(this);
-
         separator.setBackgroundColor(themeBorderColor());
-
         card.addView(
                 separator,
                 new LinearLayout.LayoutParams(
@@ -4271,91 +3897,70 @@ if (appliedThemeColor != currentThemeColor ||
                         dp(1)
                 )
         );
-
         // =====================================================
         // عنوان تجربه
         // =====================================================
-
         TextView experienceTitleView =
                 new TextView(this);
-
         experienceTitleView.setText(
                 experienceTitle
         );
-
         experienceTitleView.setTextSize(17);
-
         experienceTitleView.setTextColor(primaryTextColor());
-
         experienceTitleView.setTypeface(
                 Typeface.create(
                         "sans-serif",
                         Typeface.BOLD
                 )
         );
-
         experienceTitleView.setGravity(
                 Gravity.RIGHT
         );
-
         experienceTitleView.setLineSpacing(
                 dp(2),
                 1.05f
         );
-
         experienceTitleView.setPadding(
                 dp(5),
                 dp(15),
                 dp(5),
                 dp(4)
         );
-
         card.addView(
                 experienceTitleView
         );
-
         // =====================================================
         // متن تجربه
         // =====================================================
-
         TextView experience =
                 new TextView(this);
-
         experience.setText(
                 experienceText
         );
-
         experience.setTextSize(15);
-
         experience.setTextColor(primaryTextColor());
-
         experience.setTypeface(
                 Typeface.create(
                         "sans-serif",
                         Typeface.NORMAL
                 )
         );
-
         experience.setGravity(
                 Gravity.RIGHT
         );
-
         experience.setLineSpacing(
                 dp(4),
                 1.08f
         );
-
         experience.setPadding(
                 dp(5),
                 dp(5),
                 dp(5),
                 dp(12)
         );
-
         card.addView(
                 experience
         );
-
         FrameLayout videoFrameForActions = null;
         // پخش‌کننده ویدیوی فید: بدون حاشیه، کنترل مرکزی، صدای قابل کنترل و نوار ظریف پایین.
         String experienceVideoUrl = document.getString("videoUrl"); // سازگاری با پست‌های قدیمی
@@ -4365,7 +3970,6 @@ if (appliedThemeColor != currentThemeColor ||
             final String stableVideoPath = experienceVideoPath == null ? "" : experienceVideoPath.trim();
             final String stableVideoUrl = experienceVideoUrl == null ? "" : experienceVideoUrl.trim();
             final String videoKey = document.getId();
-
             FrameLayout videoFrame = new FrameLayout(this);
             videoFrameForActions = videoFrame;
             GradientDrawable videoFrameBackground = new GradientDrawable();
@@ -4381,13 +3985,11 @@ if (appliedThemeColor != currentThemeColor ||
             // تا لبه داخلی کارت گسترش می‌دهیم تا نوار خالی کناره‌ها باقی نماند.
             // ارتفاع فعلی 360 و سقف تطبیق نسبت تصویر 520 بدون تغییر حفظ می‌شوند.
             videoFrameParams.setMargins(-dp(12), dp(8), -dp(12), dp(12));
-
             VideoView experienceVideo = new VideoView(this);
             // از پوشاندن Surface ویدیو با پس‌زمینه خود VideoView جلوگیری می‌کنیم.
             experienceVideo.setBackgroundColor(Color.TRANSPARENT);
             videoFrame.addView(experienceVideo, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
             // لایه مرکزی فقط هنگام توقف/بارگذاری دیده می‌شود.
             TextView centerPlay = new TextView(this);
             centerPlay.setText("▶");
@@ -4397,7 +3999,6 @@ if (appliedThemeColor != currentThemeColor ||
             centerPlay.setBackground(createVideoControlCircle());
             FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(dp(66), dp(66), Gravity.CENTER);
             videoFrame.addView(centerPlay, centerParams);
-
             // نوار پایین: ذخیره، صدا و پیشرفت باریک.
             LinearLayout bottomPanel = new LinearLayout(this);
             bottomPanel.setOrientation(LinearLayout.VERTICAL);
@@ -4406,7 +4007,6 @@ if (appliedThemeColor != currentThemeColor ||
             FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
             videoFrame.addView(bottomPanel, bottomParams);
-
             SeekBar videoSeek = new SeekBar(this);
             videoSeek.setMax(1000);
             videoSeek.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(20, 190, 164)));
@@ -4415,7 +4015,6 @@ if (appliedThemeColor != currentThemeColor ||
             LinearLayout.LayoutParams seekParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
             bottomPanel.addView(videoSeek, seekParams);
-
             LinearLayout actionRow = new LinearLayout(this);
             actionRow.setGravity(Gravity.CENTER_VERTICAL);
             actionRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -4432,7 +4031,6 @@ if (appliedThemeColor != currentThemeColor ||
             videoTime.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
             actionRow.addView(videoTime, new LinearLayout.LayoutParams(0, dp(30), 1));
             bottomPanel.addView(actionRow);
-
             final boolean[] seeking = {false};
             final boolean[] muted = {false};
             final boolean[] prepared = {false};
@@ -4466,7 +4064,6 @@ if (appliedThemeColor != currentThemeColor ||
                                 + " / " + formatVideoTime(experienceVideo.getDuration()));
                 }
             });
-
             Runnable togglePlayback = () -> {
                 videoHandler.removeCallbacks(hideCenterControl[0]);
                 if (pendingAutoStartExperienceVideo == experienceVideo) {
@@ -4515,7 +4112,6 @@ if (appliedThemeColor != currentThemeColor ||
                 }
                 muteButton.setText(muted[0] ? "🔇" : "🔊");
             });
-
             experienceVideo.setOnPreparedListener(mp -> {
                 prepared[0] = true;
                 completed[0] = false;
@@ -4586,7 +4182,6 @@ if (appliedThemeColor != currentThemeColor ||
             else experienceVideo.setVideoURI(Uri.parse(stableVideoUrl));
             card.addView(videoFrame, videoFrameParams);
         }
-
         // تصویر تجربه (در صورت وجود)
         if (experienceImageUrl != null && !experienceImageUrl.trim().isEmpty()) {
             ImageView experienceImage = new ImageView(this);
@@ -4602,29 +4197,23 @@ if (appliedThemeColor != currentThemeColor ||
             final String imageToOpen = experienceImageUrl;
             experienceImage.setOnClickListener(v -> showExperienceImage(imageToOpen));
         }
-
         // =====================================================
         // ردیف لایک + تاریخ
         // =====================================================
-
         LinearLayout likeRow =
                 new LinearLayout(this);
-
         likeRow.setOrientation(
                 LinearLayout.HORIZONTAL
         );
-
         likeRow.setGravity(
                 Gravity.CENTER_VERTICAL
         );
-
         likeRow.setPadding(
                 dp(2),
                 dp(2),
                 dp(2),
                 dp(3)
         );
-
         // واکنش یکپارچه: لمس کوتاه لایک، نگه‌داشتن برای انتخاب لایک یا قلب
         TextView likeButton = new TextView(this);
         likeButton.setText(text("👍 واکنش"));
@@ -4636,7 +4225,6 @@ if (appliedThemeColor != currentThemeColor ||
         likeButton.setBackground(createReactionBackground(
                 Color.rgb(239, 247, 255), Color.rgb(193, 220, 246)));
         likeRow.addView(likeButton, new LinearLayout.LayoutParams(dp(92), dp(36)));
-
         TextView heartButton = new TextView(this);
         heartButton.setText("♡");
         heartButton.setTextSize(22);
@@ -4644,14 +4232,12 @@ if (appliedThemeColor != currentThemeColor ||
         heartButton.setGravity(Gravity.CENTER);
         heartButton.setContentDescription(text("❤️ قلب"));
         likeRow.addView(heartButton, new LinearLayout.LayoutParams(dp(38), dp(36)));
-
         TextView likeCount = new TextView(this);
         likeCount.setText(text("۰")); likeCount.setTextSize(13);
         likeCount.setTextColor(secondaryTextColor());
         likeCount.setGravity(Gravity.CENTER_VERTICAL);
         likeCount.setPadding(dp(4), 0, dp(8), 0);
         likeRow.addView(likeCount, new LinearLayout.LayoutParams(dp(25), dp(36)));
-
         TextView heartCount = new TextView(this);
         heartCount.setText(text("۰")); heartCount.setTextSize(13);
         heartCount.setTextColor(Color.rgb(211, 48, 72));
@@ -4682,7 +4268,6 @@ if (appliedThemeColor != currentThemeColor ||
             chooserBg.setCornerRadius(dp(22));
             chooserBg.setStroke(dp(1), themeBorderColor());
             chooser.setBackground(chooserBg);
-
             TextView likeChoice = new TextView(ExperienceListActivity.this);
             likeChoice.setText("👍  " + text("لایک"));
             likeChoice.setTextSize(15);
@@ -4691,7 +4276,6 @@ if (appliedThemeColor != currentThemeColor ||
             likeChoice.setGravity(Gravity.CENTER);
             likeChoice.setBackground(createReactionBackground(
                     Color.rgb(235, 245, 255), Color.rgb(174, 211, 245)));
-
             TextView heartChoice = new TextView(ExperienceListActivity.this);
             heartChoice.setText("❤️  " + text("قلب"));
             heartChoice.setTextSize(15);
@@ -4700,7 +4284,6 @@ if (appliedThemeColor != currentThemeColor ||
             heartChoice.setGravity(Gravity.CENTER);
             heartChoice.setBackground(createReactionBackground(
                     Color.rgb(255, 239, 243), Color.rgb(246, 190, 203)));
-
             LinearLayout.LayoutParams reactionChoiceParams =
                     new LinearLayout.LayoutParams(0, dp(48), 1);
             chooser.addView(likeChoice, reactionChoiceParams);
@@ -4708,7 +4291,6 @@ if (appliedThemeColor != currentThemeColor ||
                     new LinearLayout.LayoutParams(0, dp(48), 1);
             heartParams.setMargins(dp(10), 0, 0, 0);
             chooser.addView(heartChoice, heartParams);
-
             AlertDialog reactionDialog = new AlertDialog.Builder(ExperienceListActivity.this)
                     .setView(chooser).create();
             likeChoice.setOnClickListener(choice -> { reactionDialog.dismiss(); toggleLike(document, currentUserId, likeButton, likeCount); });
@@ -4722,49 +4304,37 @@ if (appliedThemeColor != currentThemeColor ||
             }
             return true;
         });
-
         // =====================================================
         // تاریخ و ساعت
         // =====================================================
-
         TextView dateTime =
                 new TextView(this);
-
         dateTime.setText(
                 getExperienceDateTime(
                         document
                 )
         );
-
         dateTime.setTextSize(10);
-
         dateTime.setTextColor(secondaryTextColor());
-
         dateTime.setGravity(
                 Gravity.CENTER_VERTICAL |
                         Gravity.RIGHT
         );
-
         dateTime.setSingleLine(true);
-
         dateTime.setEllipsize(
                 android.text.TextUtils.TruncateAt.END
         );
-
         LinearLayout.LayoutParams dateParams =
                 new LinearLayout.LayoutParams(
                         0,
                         dp(35),
                         1
                 );
-
         likeRow.addView(
                 dateTime,
                 dateParams
         );
-
         card.addView(likeRow);
-
         // وضعیت جداگانهٔ لایک و قلب
         loadLikeStatus(document, currentUserId, likeButton, likeCount);
         loadHeartStatus(document, heartButton, heartCount);
@@ -4776,7 +4346,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
             toggleHeart(document, currentUserId, heartButton, heartCount);
         });
-
         // کامنت و اشتراک‌گذاری مستقیماً روی کارت اصلی
         LinearLayout socialRow = new LinearLayout(this);
         socialRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -4792,7 +4361,6 @@ if (appliedThemeColor != currentThemeColor ||
         commentsButton.setElevation(dp(2));
         commentsButton.setBackground(createReactionBackground(
                 Color.rgb(235, 248, 250), Color.rgb(125, 195, 205)));
-
         TextView shareButtonCard = new TextView(this);
         shareButtonCard.setText(text("↗ اشتراک‌گذاری"));
         shareButtonCard.setTextSize(13);
@@ -4804,7 +4372,6 @@ if (appliedThemeColor != currentThemeColor ||
         shareButtonCard.setElevation(dp(2));
         shareButtonCard.setBackground(createReactionBackground(
                 Color.rgb(255, 249, 231), Color.rgb(220, 190, 115)));
-
         TextView savePostButton = new TextView(this);
         savePostButton.setText(text("🔖 ذخیره"));
         savePostButton.setTextSize(13);
@@ -4816,7 +4383,6 @@ if (appliedThemeColor != currentThemeColor ||
         savePostButton.setBackground(createReactionBackground(
                 cardSurfaceColor(), themeAccentColor()));
         savePostButton.setContentDescription(text("🔖 ذخیره"));
-
         LinearLayout.LayoutParams commentParams = new LinearLayout.LayoutParams(0, dp(44), 1);
         commentParams.setMargins(dp(3), dp(5), dp(3), dp(2));
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(0, dp(44), 1);
@@ -4831,7 +4397,6 @@ if (appliedThemeColor != currentThemeColor ||
         loadSavedExperienceStatus(document.getId(), savePostButton);
         savePostButton.setOnClickListener(v -> toggleSavedExperience(document, savePostButton));
         commentsButton.setOnClickListener(v -> showComments(document.getReference(), commentsButton));
-
         // نسخه‌های ثابت برای استفاده داخل lambda اشتراک‌گذاری
         final String shareTitle = experienceTitle;
         final String shareText = experienceText;
@@ -4841,7 +4406,6 @@ if (appliedThemeColor != currentThemeColor ||
                 detailSafe(shareText),
                 shareImageUrl
         ));
-
         // نوار شناور اختصاصی ویدیو: واکنش، کامنت، نشانک و اشتراک‌گذاری روی خود ویدیو.
         // برای تجربه‌های متنی/عکسی، ردیف استاندارد پایین کارت بدون تغییر باقی می‌ماند.
         if (videoFrameForActions != null) {
@@ -4850,7 +4414,6 @@ if (appliedThemeColor != currentThemeColor ||
             likeCount.setVisibility(View.GONE);
             heartCount.setVisibility(View.GONE);
             socialRow.setVisibility(View.GONE);
-
             LinearLayout actionRail = new LinearLayout(this);
             actionRail.setOrientation(LinearLayout.VERTICAL);
             actionRail.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -4861,12 +4424,10 @@ if (appliedThemeColor != currentThemeColor ||
             railBackground.setStroke(dp(1), 0x33FFFFFF);
             actionRail.setBackground(railBackground);
             actionRail.setElevation(dp(5));
-
             FrameLayout.LayoutParams railParams = new FrameLayout.LayoutParams(
                     dp(62), ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.RIGHT | Gravity.CENTER_VERTICAL);
             railParams.setMargins(0, 0, dp(8), dp(8));
-
             // آواتار کوچک از همان اطلاعات پروفایل موجود؛ مسیر ویرایش عکس جداگانه‌ای اضافه نمی‌شود.
             FrameLayout avatarHolder = new FrameLayout(this);
             ImageView videoAuthorAvatar = new ImageView(this);
@@ -4894,7 +4455,6 @@ if (appliedThemeColor != currentThemeColor ||
             LinearLayout.LayoutParams avatarRailParams = new LinearLayout.LayoutParams(dp(48), dp(52));
             avatarRailParams.bottomMargin = dp(5);
             actionRail.addView(avatarHolder, avatarRailParams);
-
             LinearLayout likeAction = createVideoOverlayAction("♡", text("واکنش"));
             LinearLayout commentAction = createVideoOverlayAction("💬", text("کامنت"));
             LinearLayout saveAction = createVideoOverlayAction("🔖", text("ذخیره"));
@@ -4908,7 +4468,6 @@ if (appliedThemeColor != currentThemeColor ||
                 }
                 @Override public void afterTextChanged(Editable editable) { }
             });
-
             TextView overlayLikeCount = (TextView) likeAction.getTag();
             TextView overlayHeartSymbol = (TextView) likeAction.getChildAt(0);
             TextView overlayCommentCount = (TextView) commentAction.getTag();
@@ -4927,24 +4486,20 @@ if (appliedThemeColor != currentThemeColor ||
                 @Override public void afterTextChanged(Editable value) { }
             });
             bindVideoOverlayCount(commentsButton, overlayCommentCount, true);
-
             likeAction.setContentDescription(text("واکنش"));
             commentAction.setContentDescription(text("کامنت"));
             saveAction.setContentDescription(text("ذخیره"));
             shareAction.setContentDescription(text("اشتراک‌گذاری"));
-
             likeAction.setOnClickListener(v -> heartButton.performClick());
             commentAction.setOnClickListener(v -> commentsButton.performClick());
             saveAction.setOnClickListener(v -> savePostButton.performClick());
             shareAction.setOnClickListener(v -> shareButtonCard.performClick());
-
             actionRail.addView(likeAction);
             actionRail.addView(commentAction);
             actionRail.addView(saveAction);
             actionRail.addView(shareAction);
             videoFrameForActions.addView(actionRail, railParams);
         }
-
         // جزئیات برای همه کاربران؛ ویرایش و حذف فقط داخل صفحه جزئیات و برای مالک
         Button detailsButton = new Button(this);
         detailsButton.setText(text("⋮ گزینه‌های تجربه"));
@@ -4954,24 +4509,19 @@ if (appliedThemeColor != currentThemeColor ||
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         detailsParams.setMargins(0, dp(5), 0, 0);
         card.addView(detailsButton, detailsParams);
-
         final String detailTitle = experienceTitle;
         final String detailText = experienceText;
         final String detailImageUrl = experienceImageUrl;
         final boolean isMyExperience = currentUserId != null && userId != null
                 && currentUserId.equals(userId);
-
         detailsButton.setOnClickListener(v -> showExperienceDetails(
                 documentId, detailTitle, detailText, detailImageUrl,
                 getExperienceDateTime(document), isMyExperience, card));
-
         return card;
     }
-
     // =========================================================
     // جزئیات کامل تجربه + ویرایش/حذف فقط برای مالک
     // =========================================================
-
     private void showExperienceDetails(
             String documentId,
             String titleValue,
@@ -4980,13 +4530,11 @@ if (appliedThemeColor != currentThemeColor ||
             String dateValue,
             boolean isOwner,
             View cardToRemove) {
-
         ScrollView scroll = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(13), dp(8), dp(13), dp(8));
         scroll.addView(box);
-
         if (imageUrl != null && !imageUrl.trim().isEmpty()) {
             ImageView image = new ImageView(this);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -4995,7 +4543,6 @@ if (appliedThemeColor != currentThemeColor ||
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(250)));
             loadExperienceImage(imageUrl, image);
             image.setOnClickListener(v -> showExperienceImage(imageUrl));
-
             // دکمهٔ ذخیرهٔ عکس در گالری، داخل جزئیات تجربه
             Button saveImageButton = new Button(this);
             saveImageButton.setText(text("⬇️ ذخیره عکس در گالری"));
@@ -5017,7 +4564,6 @@ if (appliedThemeColor != currentThemeColor ||
             box.addView(saveImageButton, saveParams);
             saveImageButton.setOnClickListener(v -> saveExperienceImage(imageUrl));
         }
-
         TextView titleView = new TextView(this);
         titleView.setText(titleValue == null ? text("بدون عنوان") : titleValue);
         titleView.setTextSize(19);
@@ -5026,7 +4572,6 @@ if (appliedThemeColor != currentThemeColor ||
         titleView.setGravity(Gravity.RIGHT);
         titleView.setPadding(0, dp(12), 0, dp(8));
         box.addView(titleView);
-
         TextView bodyView = new TextView(this);
         bodyView.setText(bodyValue == null ? "" : bodyValue);
         bodyView.setTextSize(16);
@@ -5034,7 +4579,6 @@ if (appliedThemeColor != currentThemeColor ||
         bodyView.setGravity(Gravity.RIGHT);
         bodyView.setLineSpacing(dp(4), 1.08f);
         box.addView(bodyView);
-
         if (dateValue != null && !dateValue.isEmpty()) {
             TextView dateView = new TextView(this);
             dateView.setText(dateValue);
@@ -5043,13 +4587,11 @@ if (appliedThemeColor != currentThemeColor ||
             dateView.setPadding(0, dp(12), 0, dp(4));
             box.addView(dateView);
         }
-
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(text("⋮ گزینه‌های تجربه"))
                 .setView(scroll)
                 .setNegativeButton(text("بستن"), null)
                 .create();
-
         if (isOwner) {
             dialog.setButton(AlertDialog.BUTTON_NEUTRAL, text("✏️ ویرایش"),
                     (d, which) -> {
@@ -5090,7 +4632,6 @@ if (appliedThemeColor != currentThemeColor ||
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Color.rgb(190, 45, 55));
         }
     }
-
     private void showExperienceImage(String imageUrl) {
         ImageView image = new ImageView(this);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -5106,7 +4647,6 @@ if (appliedThemeColor != currentThemeColor ||
                         (dialog, which) -> saveExperienceImage(imageUrl))
                 .show();
     }
-
     /**
      * دانلود عکس تجربه و ذخیرهٔ آن در پوشهٔ Pictures/Tajrobehha؛
      * در اندروید ۱۰ به بالا از MediaStore استفاده می‌شود و اجازهٔ ذخیره‌سازی
@@ -5123,7 +4663,6 @@ if (appliedThemeColor != currentThemeColor ||
                     Toast.LENGTH_LONG).show();
             return;
         }
-
         Toast.makeText(this, text("در حال ذخیره عکس..."), Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             Bitmap bitmap = null;
@@ -5139,7 +4678,6 @@ if (appliedThemeColor != currentThemeColor ||
                     connection.disconnect();
                 }
                 if (bitmap == null) throw new IOException(text("تصویر قابل خواندن نیست"));
-
                 String fileName = "Tajrobehha_" + System.currentTimeMillis() + ".jpg";
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
@@ -5147,11 +4685,9 @@ if (appliedThemeColor != currentThemeColor ||
                 values.put(MediaStore.Images.Media.RELATIVE_PATH,
                         Environment.DIRECTORY_PICTURES + "/Tajrobehha");
                 values.put(MediaStore.Images.Media.IS_PENDING, 1);
-
                 android.net.Uri imageUri = getContentResolver().insert(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
                 if (imageUri == null) throw new IOException(text("ذخیره‌سازی شروع نشد"));
-
                 try (OutputStream output = getContentResolver().openOutputStream(imageUri)) {
                     if (output == null || !bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)) {
                         getContentResolver().delete(imageUri, null, null);
@@ -5172,7 +4708,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
         }).start();
     }
-
     private String experienceCacheKey(String value) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"));
@@ -5183,7 +4718,6 @@ if (appliedThemeColor != currentThemeColor ||
             return Integer.toHexString(String.valueOf(value).hashCode());
         }
     }
-
     // تصاویر مشاهده‌شده در فضای دائمی خصوصی برنامه ذخیره می‌شوند تا آفلاین باقی بمانند.
     private File experienceCacheDir(String type) {
         String folderName = "tajro_" + type + "_cache";
@@ -5206,7 +4740,6 @@ if (appliedThemeColor != currentThemeColor ||
         if (!dir.exists()) dir.mkdirs();
         return dir;
     }
-
     // فایل ویدیوی مشاهده‌شده در حافظه خصوصی برنامه نگهداری می‌شود؛ به گالری منتقل نمی‌شود.
     private File getCachedPrivateVideo(String videoPath) {
         File dir = experienceCacheDir("videos");
@@ -5218,7 +4751,6 @@ if (appliedThemeColor != currentThemeColor ||
         }
         return null;
     }
-
     // دانلود پس‌زمینه برای تماشای آفلاین در دفعات بعد؛ فایل ناقص هرگز به‌عنوان ویدیوی کامل استفاده نمی‌شود.
     private void cachePrivateVideoFromUrl(String signedUrl, String videoPath) {
         if (signedUrl == null || signedUrl.trim().isEmpty()
@@ -5273,7 +4805,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
         }, "intaj-video-cache").start();
     }
-
     // ذخیره دائمی عکس؛ دانلود نیمه‌تمام با Range در تلاش بعدی ادامه می‌یابد.
     private File cacheExperienceImage(String url) {
         File dir = experienceCacheDir("images");
@@ -5338,7 +4869,6 @@ if (appliedThemeColor != currentThemeColor ||
             if (connection != null) connection.disconnect();
         }
     }
-
     private void trimExperienceCache(File dir, long maxBytes) {
         File[] files = dir.listFiles();
         if (files == null) return;
@@ -5352,7 +4882,6 @@ if (appliedThemeColor != currentThemeColor ||
             if (file.delete()) total -= size;
         }
     }
-
     private void loadExperienceImage(String imageUrl, ImageView imageView) {
         if (imageUrl == null || imageUrl.trim().isEmpty() || imageView == null) return;
         final String key = imageUrl.trim();
@@ -5380,13 +4909,10 @@ if (appliedThemeColor != currentThemeColor ||
             });
         });
     }
-
     // =========================================================
     // لایک
     // =========================================================
-
     private String detailSafe(String value) { return value == null ? "" : value; }
-
     private void shareExperience(String title, String body, String imageUrl) {
         StringBuilder out = new StringBuilder();
         if (!title.trim().isEmpty()) out.append(title.trim()).append("\n\n");
@@ -5397,12 +4923,10 @@ if (appliedThemeColor != currentThemeColor ||
         intent.putExtra(Intent.EXTRA_TEXT, out.toString());
         startActivity(Intent.createChooser(intent, text("اشتراک‌گذاری تجربه")));
     }
-
     private void loadCommentCount(DocumentReference experience, TextView target) {
         experience.collection("comments").get().addOnSuccessListener(q ->
                 target.setText(text("💬 کامنت (") + formatCount(q.size()) + ")"));
     }
-
     private void showComments(DocumentReference experience, TextView countView) {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -5420,10 +4944,8 @@ if (appliedThemeColor != currentThemeColor ||
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(text("کامنت‌ها"))
                 .setView(content).setNegativeButton(text("بستن"), null)
                 .setPositiveButton(text("ثبت کامنت"), null).create();
-
         Runnable reload = () -> renderExperienceComments(experience, list, countView);
         reload.run();
-
         dialog.setOnShowListener(unused -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             FirebaseUser user = auth == null ? null : auth.getCurrentUser();
             String value = input.getText().toString().trim();
@@ -5448,7 +4970,6 @@ if (appliedThemeColor != currentThemeColor ||
         }));
         dialog.show();
     }
-
     private void renderExperienceComments(DocumentReference experience, LinearLayout list,
                                           TextView countView) {
         experience.collection("comments").get().addOnSuccessListener(q -> {
@@ -5472,7 +4993,6 @@ if (appliedThemeColor != currentThemeColor ||
                 row.setOrientation(LinearLayout.VERTICAL);
                 row.setPadding(dp(9), dp(7), dp(9), dp(7));
                 row.setBackground(createReactionBackground(cardSurfaceColor(), themeBorderColor()));
-
                 LinearLayout heading = new LinearLayout(this);
                 heading.setOrientation(LinearLayout.HORIZONTAL);
                 heading.setGravity(Gravity.CENTER_VERTICAL);
@@ -5488,14 +5008,12 @@ if (appliedThemeColor != currentThemeColor ||
                         new LinearLayout.LayoutParams(dp(34), dp(34));
                 commentAvatarParams.setMargins(0, 0, dp(8), 0);
                 heading.addView(commentAvatar, commentAvatarParams);
-
                 TextView name = new TextView(this);
                 name.setText(text("کاربر"));
                 name.setTextSize(13);
                 name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                 name.setTextColor(themeAccentColor());
                 heading.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
-
                 FirebaseUser current = auth == null ? null : auth.getCurrentUser();
                 boolean ownComment = current != null && current.getUid().equals(uid);
                 if (ownComment) {
@@ -5511,7 +5029,6 @@ if (appliedThemeColor != currentThemeColor ||
                             list, countView));
                 }
                 row.addView(heading);
-
                 TextView body = new TextView(this);
                 body.setText(comment == null ? "" : comment);
                 body.setTextSize(14);
@@ -5522,7 +5039,6 @@ if (appliedThemeColor != currentThemeColor ||
                 LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
                 rowParams.setMargins(0, 0, 0, dp(7));
                 list.addView(row, rowParams);
-
                 if (uid != null && !uid.trim().isEmpty()) {
                     db.collection("users").document(uid).get().addOnSuccessListener(u -> {
                         String displayName = firstNonEmpty(u.getString("name"),
@@ -5538,7 +5054,6 @@ if (appliedThemeColor != currentThemeColor ||
         }).addOnFailureListener(e ->
                 Toast.makeText(this, text("بارگذاری کامنت‌ها ناموفق بود"), Toast.LENGTH_SHORT).show());
     }
-
     private void showCommentActions(DocumentReference experience, String commentId, String oldText,
                                     LinearLayout list, TextView countView) {
         String[] options = {text("ویرایش"), text("حذف کامنت")};
@@ -5577,7 +5092,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
         }).show();
     }
-
     private void showReactors(DocumentReference experience, String initialTab) {
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setPadding(dp(12), dp(8), dp(12), dp(8));
         LinearLayout tabs = new LinearLayout(this); tabs.setOrientation(LinearLayout.HORIZONTAL);
@@ -5632,7 +5146,6 @@ if (appliedThemeColor != currentThemeColor ||
         for (int i=0;i<labels.length;i++) { final String key=keys[i]; Button b=new Button(this); b.setText(labels[i]); tabs.addView(b,new LinearLayout.LayoutParams(0,dp(44),1)); b.setOnClickListener(v->{selected[0]=key;render[0].run();}); }
         dialog.show(); render[0].run();
     }
-
     private GradientDrawable createReactionBackground(int fill, int stroke) {
         GradientDrawable drawable = new GradientDrawable();
         if (isDarkThemePalette()) {
@@ -5645,7 +5158,6 @@ if (appliedThemeColor != currentThemeColor ||
         drawable.setCornerRadius(dp(18));
         return drawable;
     }
-
     private void loadHeartStatus(DocumentSnapshot experience, TextView heartButton,
                                  TextView heartCount) {
         CollectionReference hearts = experience.getReference().collection("hearts");
@@ -5656,7 +5168,6 @@ if (appliedThemeColor != currentThemeColor ||
         }).addOnFailureListener(e ->
                 Toast.makeText(ExperienceListActivity.this,
                         text("بارگذاری تعداد قلب‌ها ناموفق بود"), Toast.LENGTH_SHORT).show());
-
         if (uid == null || heartButton == null) {
             if (heartButton != null) {
                 heartButton.setText("♡");
@@ -5672,14 +5183,12 @@ if (appliedThemeColor != currentThemeColor ||
         }).addOnFailureListener(e ->
                 Log.w("ExperienceHeart", "Could not load current user's heart state", e));
     }
-
     private void toggleHeart(DocumentSnapshot experience, String currentUserId,
                              TextView heartButton, TextView heartCount) {
         if (currentUserId == null || currentUserId.trim().isEmpty()) return;
         DocumentReference experienceRef = experience.getReference();
         DocumentReference heartRef = experienceRef.collection("hearts").document(currentUserId);
         DocumentReference likeRef = experienceRef.collection("likes").document(currentUserId);
-
         heartButton.setEnabled(false);
         db.runTransaction(transaction -> {
             DocumentSnapshot heartSnap = transaction.get(heartRef);
@@ -5712,14 +5221,12 @@ if (appliedThemeColor != currentThemeColor ||
             loadHeartStatus(experience, heartButton, heartCount);
         });
     }
-
     private void loadLikeStatus(
             DocumentSnapshot experience,
             String currentUserId,
             TextView likeButton,
             TextView likeCount
     ) {
-
         DocumentReference likesReference =
                 experience.getReference()
                         .collection("likes")
@@ -5728,20 +5235,16 @@ if (appliedThemeColor != currentThemeColor ||
                                         ? "anonymous"
                                         : currentUserId
                         );
-
         likesReference.get()
                 .addOnSuccessListener(
                         likeDocument -> {
-
                             boolean liked =
                                     likeDocument.exists();
-
                             likeButton.setText(
                                     liked
                                             ? text("👍 لایک")
                                             : text("👍 لایک")
                             );
-
                             loadLikeCount(
                                     experience,
                                     likeCount
@@ -5755,17 +5258,14 @@ if (appliedThemeColor != currentThemeColor ||
                         )
                 );
     }
-
     private void loadLikeCount(
             DocumentSnapshot experience,
             TextView likeCount
     ) {
-
         Long savedCount =
                 experience.getLong(
                         "likesCount"
                 );
-
         if (savedCount != null) {
             // likesCount is maintained transactionally by toggleLike().
             // Trust this field instead of downloading every like document
@@ -5773,7 +5273,6 @@ if (appliedThemeColor != currentThemeColor ||
             likeCount.setText(formatCount(Math.max(0L, savedCount)));
             return;
         }
-
         // Compatibility fallback for older experiences created before
         // likesCount was added to the experience document.
         experience.getReference()
@@ -5782,7 +5281,6 @@ if (appliedThemeColor != currentThemeColor ||
                 .addOnSuccessListener(querySnapshot ->
                         likeCount.setText(formatCount(querySnapshot.size())));
     }
-
     private void toggleLike(
             DocumentSnapshot experience,
             String currentUserId,
@@ -5790,17 +5288,14 @@ if (appliedThemeColor != currentThemeColor ||
             TextView likeCount
     ) {
         if (currentUserId == null || currentUserId.trim().isEmpty()) return;
-
         DocumentReference experienceRef = experience.getReference();
         DocumentReference likeRef = experienceRef.collection("likes").document(currentUserId);
         DocumentReference heartRef = experienceRef.collection("hearts").document(currentUserId);
-
         db.runTransaction(transaction -> {
             // همه اسناد مورد نیاز قبل از شروع نوشتن خوانده می‌شوند.
             DocumentSnapshot experienceSnap = transaction.get(experienceRef);
             DocumentSnapshot likeSnap = transaction.get(likeRef);
             DocumentSnapshot heartSnap = transaction.get(heartRef);
-
             if (!experienceSnap.exists()) {
                 throw new com.google.firebase.firestore.FirebaseFirestoreException(
                         "Experience not found",
@@ -5808,13 +5303,11 @@ if (appliedThemeColor != currentThemeColor ||
                 );
             }
             if (heartSnap.exists()) return "has_heart";
-
             Long savedCount = experienceSnap.getLong("likesCount");
             // Older experiences may not have likesCount. In that case,
             // preserve the legacy counter behavior rather than writing an
             // incorrect count starting from zero.
             long count = savedCount == null ? 0L : Math.max(0L, savedCount);
-
             if (likeSnap.exists()) {
                 transaction.delete(likeRef);
                 if (savedCount != null) {
@@ -5822,7 +5315,6 @@ if (appliedThemeColor != currentThemeColor ||
                 }
                 return "removed";
             }
-
             java.util.HashMap<String, Object> data = new java.util.HashMap<>();
             data.put("userId", currentUserId);
             data.put("timestamp", FieldValue.serverTimestamp());
@@ -5843,12 +5335,10 @@ if (appliedThemeColor != currentThemeColor ||
             loadLikeCountFromSubcollection(experienceRef, likeCount);
         });
     }
-
     private void loadLikeCountFromSubcollection(
             DocumentReference experienceReference,
             TextView likeCount
     ) {
-
         // Read the single experience document: toggleLike() updates
         // likesCount in the same Firestore transaction as the like itself.
         // This avoids downloading the complete likes subcollection after
@@ -5865,25 +5355,19 @@ if (appliedThemeColor != currentThemeColor ||
                     }
                 });
     }
-
     private String formatCount(long count) {
-
         return toPersianDigits(
                 String.valueOf(count)
         );
     }
-
     private int getCountFromText(
             TextView textView
     ) {
-
         try {
-
             String value =
                     textView.getText()
                             .toString()
                             .trim();
-
             value =
                     value
                             .replace(text("۰"), "0")
@@ -5896,63 +5380,44 @@ if (appliedThemeColor != currentThemeColor ||
                             .replace(text("۷"), "7")
                             .replace(text("۸"), "8")
                             .replace(text("۹"), "9");
-
             return Integer.parseInt(value);
-
         } catch (Exception e) {
-
             return 0;
         }
     }
-
     // =========================================================
     // تاریخ
     // =========================================================
-
     private String getExperienceDateTime(
             DocumentSnapshot document
     ) {
-
         try {
-
             Timestamp timestamp =
                     document.getTimestamp(
                             "timestamp"
                     );
-
             if (timestamp == null) {
                 return "";
             }
-
             Date date =
                     timestamp.toDate();
-
             Calendar calendar =
                     Calendar.getInstance();
-
             calendar.setTime(date);
-
             int gy =
                     calendar.get(Calendar.YEAR);
-
             int gm =
                     calendar.get(Calendar.MONTH) + 1;
-
             int gd =
                     calendar.get(Calendar.DAY_OF_MONTH);
-
             int hour =
                     calendar.get(Calendar.HOUR_OF_DAY);
-
             int minute =
                     calendar.get(Calendar.MINUTE);
-
             int second =
                     calendar.get(Calendar.SECOND);
-
             String lang = LanguageManager.getLanguage(this);
             String dateText;
-
             // زبان انگلیسی: تاریخ میلادی؛ زبان‌های دری/فارسی و دیگر زبان‌های راست‌به‌چپ: هجری شمسی.
             if ("en".equals(lang)) {
                 dateText = String.format(
@@ -5962,7 +5427,6 @@ if (appliedThemeColor != currentThemeColor ||
                 );
                 return dateText;
             }
-
             int[] jalali = gregorianToJalali(gy, gm, gd);
             dateText = String.format(
                     java.util.Locale.US,
@@ -5970,50 +5434,38 @@ if (appliedThemeColor != currentThemeColor ||
                     jalali[0], jalali[1], jalali[2], hour, minute, second
             );
             return toPersianDigits(dateText);
-
         } catch (Exception e) {
-
             return "";
         }
     }
-
     private int[] gregorianToJalali(
             int gy,
             int gm,
             int gd
     ) {
-
         int[] gDaysInMonth = {
                 31, 28, 31, 30, 31, 30,
                 31, 31, 30, 31, 30, 31
         };
-
         int[] jDaysInMonth = {
                 31, 31, 31, 31, 31, 31,
                 30, 30, 30, 30, 30, 29
         };
-
         int gy2 =
                 gy - 1600;
-
         int gm2 =
                 gm - 1;
-
         int gd2 =
                 gd - 1;
-
         int gDayNo =
                 365 * gy2
                         + (gy2 + 3) / 4
                         - (gy2 + 99) / 100
                         + (gy2 + 399) / 400;
-
         for (int i = 0; i < gm2; ++i) {
-
             gDayNo +=
                     gDaysInMonth[i];
         }
-
         if (gm2 > 1 &&
                 (
                         (gy % 4 == 0 &&
@@ -6021,39 +5473,27 @@ if (appliedThemeColor != currentThemeColor ||
                                 ||
                                 (gy % 400 == 0)
                 )) {
-
             gDayNo++;
         }
-
         gDayNo += gd2;
-
         int jDayNo =
                 gDayNo - 79;
-
         int jNp =
                 jDayNo / 12053;
-
         jDayNo %= 12053;
-
         int jy =
                 979 +
                         33 * jNp +
                         4 * (jDayNo / 1461);
-
         jDayNo %= 1461;
-
         if (jDayNo >= 366) {
-
             jy +=
                     (jDayNo - 1) / 365;
-
             jDayNo =
                     (jDayNo - 1) % 365;
         }
-
         int jm;
         int jd;
-
         for (
                 jm = 0;
                 jm < 11 &&
@@ -6061,25 +5501,20 @@ if (appliedThemeColor != currentThemeColor ||
                                 jDaysInMonth[jm];
                 ++jm
         ) {
-
             jDayNo -=
                     jDaysInMonth[jm];
         }
-
         jd =
                 jDayNo + 1;
-
         return new int[]{
                 jy,
                 jm + 1,
                 jd
         };
     }
-
     private String toPersianDigits(
             String value
     ) {
-
         return value
                 .replace("0", text("۰"))
                 .replace("1", text("۱"))
@@ -6092,11 +5527,9 @@ if (appliedThemeColor != currentThemeColor ||
                 .replace("8", text("۸"))
                 .replace("9", text("۹"));
     }
-
     // =========================================================
     // اطلاعات پروفایل
     // =========================================================
-
     private void loadUserProfile(
             String userId,
             TextView authorName,
@@ -6104,24 +5537,20 @@ if (appliedThemeColor != currentThemeColor ||
             String fallbackName
     ) {
         if (userId == null || userId.trim().isEmpty()) return;
-
         ProfileViewTarget target = new ProfileViewTarget(userId, authorName, profileImage);
         UserProfileData cached = userProfileCache.get(userId);
         if (cached != null) {
             applyUserProfile(target, cached);
             return;
         }
-
         List<ProfileViewTarget> waiting = pendingProfileTargets.get(userId);
         if (waiting == null) {
             waiting = new ArrayList<>();
             pendingProfileTargets.put(userId, waiting);
         }
         waiting.add(target);
-
         // برای هر کاربر فقط یک درخواست هم‌زمان ارسال می‌شود.
         if (!userProfileRequests.add(userId)) return;
-
         DocumentReference userRef = db.collection("users").document(userId);
         // ابتدا کش محلی Firestore: اگر موجود باشد نام تقریباً فوری نمایش داده می‌شود.
         userRef.get(Source.CACHE).addOnSuccessListener(cachedDocument -> {
@@ -6153,7 +5582,6 @@ if (appliedThemeColor != currentThemeColor ||
             });
         });
     }
-
     private UserProfileData makeUserProfileData(DocumentSnapshot document, String fallbackName) {
         String name = fallbackName;
         String photoUrl = "";
@@ -6168,16 +5596,46 @@ if (appliedThemeColor != currentThemeColor ||
         }
         return new UserProfileData(name, photoUrl);
     }
-
     private void applyPendingUserProfile(String userId, UserProfileData data) {
         List<ProfileViewTarget> targets = pendingProfileTargets.remove(userId);
         userProfileRequests.remove(userId);
         if (targets == null) return;
         for (ProfileViewTarget target : targets) applyUserProfile(target, data);
     }
-
+    private void refreshUserProfileTargets(String userId) {
+        if (userId == null || userId.trim().isEmpty() || db == null) return;
+        userProfileCache.remove(userId);
+        userProfileRequests.remove(userId);
+        pendingProfileTargets.remove(userId);
+        db.collection("users").document(userId).get(Source.SERVER)
+                .addOnSuccessListener(document -> {
+                    if (isFinishing() || !document.exists()) return;
+                    UserProfileData fresh = makeUserProfileData(document, "کاربر");
+                    userProfileCache.put(userId, fresh);
+                    List<ProfileViewTarget> targets = activeProfileTargets.get(userId);
+                    if (targets == null) return;
+                    for (ProfileViewTarget target : new ArrayList<>(targets)) {
+                        if (target.nameView != null && target.imageView != null
+                                && userId.equals(target.nameView.getTag())) {
+                            applyUserProfile(target, fresh);
+                        }
+                    }
+                })
+                .addOnFailureListener(error -> Log.w("ProfileSync", "Could not refresh changed profile", error));
+    }
     private void applyUserProfile(ProfileViewTarget target, UserProfileData data) {
         if (target.nameView == null || target.imageView == null) return;
+        target.nameView.setTag(target.userId);
+        List<ProfileViewTarget> activeTargets = activeProfileTargets.get(target.userId);
+        if (activeTargets == null) {
+            activeTargets = new ArrayList<>();
+            activeProfileTargets.put(target.userId, activeTargets);
+        }
+        boolean alreadyTracked = false;
+        for (ProfileViewTarget existing : activeTargets) {
+            if (existing.nameView == target.nameView) { alreadyTracked = true; break; }
+        }
+        if (!alreadyTracked) activeTargets.add(target);
         target.nameView.setText(data.name);
         if (data.photoUrl != null && !data.photoUrl.isEmpty()) {
             target.imageView.setTag(data.photoUrl);
@@ -6187,14 +5645,12 @@ if (appliedThemeColor != currentThemeColor ||
                 showPublicProfile(target.userId, data.name, data.photoUrl);
         authorRowClickable(target.imageView, target.nameView, openProfile);
     }
-
     private void authorRowClickable(ImageView image, TextView name, View.OnClickListener listener) {
         image.setClickable(true);
         name.setClickable(true);
         image.setOnClickListener(listener);
         name.setOnClickListener(listener);
     }
-
     private String firstNonEmpty(String... values) {
         if (values != null) {
             for (String value : values) {
@@ -6203,7 +5659,6 @@ if (appliedThemeColor != currentThemeColor ||
         }
         return "";
     }
-
     // دکمهٔ فشرده و خوانا برای نوار شناور روی ویدیو.
     private LinearLayout createVideoOverlayAction(String icon, String caption) {
         LinearLayout item = new LinearLayout(this);
@@ -6218,7 +5673,6 @@ if (appliedThemeColor != currentThemeColor ||
         actionSurface.setStroke(dp(1), 0x55FFFFFF);
         item.setBackground(actionSurface);
         item.setElevation(dp(2));
-
         TextView symbol = new TextView(this);
         symbol.setText(icon);
         symbol.setTextColor(Color.WHITE);
@@ -6227,7 +5681,6 @@ if (appliedThemeColor != currentThemeColor ||
         symbol.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
         item.addView(symbol, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
-
         TextView count = new TextView(this);
         count.setText("0");
         count.setTextColor(Color.WHITE);
@@ -6235,7 +5688,6 @@ if (appliedThemeColor != currentThemeColor ||
         count.setGravity(Gravity.CENTER);
         item.addView(count, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(15)));
-
         TextView title = new TextView(this);
         title.setText(caption);
         title.setTextColor(Color.WHITE);
@@ -6245,11 +5697,9 @@ if (appliedThemeColor != currentThemeColor ||
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         item.addView(title, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(15)));
-
         item.setTag(count);
         return item;
     }
-
     // شمارندهٔ نوار روی ویدیو از همان TextViewهای اصلی تغذیه می‌شود تا دو منبع داده نداشته باشیم.
     private void bindVideoOverlayCount(TextView source, TextView target, boolean parseParentheses) {
         if (source == null || target == null) return;
@@ -6270,7 +5720,6 @@ if (appliedThemeColor != currentThemeColor ||
             @Override public void afterTextChanged(Editable editable) { }
         });
     }
-
     private void showSavedExperiences() {
         FirebaseUser user = auth == null ? null : auth.getCurrentUser();
         if (user == null) {
@@ -6278,7 +5727,6 @@ if (appliedThemeColor != currentThemeColor ||
                     Toast.LENGTH_SHORT).show();
             return;
         }
-
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -6288,7 +5736,6 @@ if (appliedThemeColor != currentThemeColor ||
                 .setTitle(text("تجربه‌های ذخیره‌شده"))
                 .setView(scroll).setPositiveButton(text("بستن"), null).create();
         dialog.show();
-
         db.collection("users").document(user.getUid()).collection("savedExperiences")
                 .orderBy("savedAt", Query.Direction.DESCENDING)
                 .get().addOnSuccessListener(saved -> {
@@ -6313,7 +5760,6 @@ if (appliedThemeColor != currentThemeColor ||
                         row.setGravity(Gravity.CENTER_VERTICAL);
                         row.setPadding(dp(8), dp(6), dp(8), dp(6));
                         row.setBackground(createReactionBackground(cardSurfaceColor(), themeBorderColor()));
-
                         TextView title = new TextView(this);
                         title.setText(firstNonEmpty(bookmark.getString("title"), text("تجربه")));
                         title.setTextColor(primaryTextColor());
@@ -6321,7 +5767,6 @@ if (appliedThemeColor != currentThemeColor ||
                         title.setMaxLines(2);
                         title.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
                         row.addView(title, new LinearLayout.LayoutParams(0, dp(46), 1f));
-
                         TextView remove = new TextView(this);
                         remove.setText("✕");
                         remove.setTextColor(Color.rgb(190, 55, 65));
@@ -6331,7 +5776,6 @@ if (appliedThemeColor != currentThemeColor ||
                         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
                         rowParams.setMargins(0, 0, 0, dp(5));
                         list.addView(row, rowParams);
-
                         row.setOnClickListener(v -> db.collection("experiences").document(id)
                                 .get().addOnSuccessListener(experienceDoc -> {
                                     if (!experienceDoc.exists()) {
@@ -6349,7 +5793,6 @@ if (appliedThemeColor != currentThemeColor ||
                                 }).addOnFailureListener(error ->
                                         Toast.makeText(this, text("تجربه ذخیره‌شده در دسترس نیست."),
                                                 Toast.LENGTH_SHORT).show()));
-
                         remove.setOnClickListener(v -> bookmark.getReference().delete()
                                 .addOnSuccessListener(unused -> {
                                     list.removeView(row);
@@ -6370,7 +5813,6 @@ if (appliedThemeColor != currentThemeColor ||
                         Toast.makeText(this, text("خطا در بارگذاری تجربه‌های ذخیره‌شده."),
                                 Toast.LENGTH_SHORT).show());
     }
-
     // نشانک تجربه‌ها: هر کاربر فقط زیرمجموعهٔ ذخیره‌شده‌های حساب خودش را می‌بیند.
     private void loadSavedExperienceStatus(String experienceId, TextView button) {
         FirebaseUser user = auth == null ? null : auth.getCurrentUser();
@@ -6391,18 +5833,15 @@ if (appliedThemeColor != currentThemeColor ||
                 .addOnFailureListener(error ->
                         Log.w("ExperienceBookmark", "Could not load saved status", error));
     }
-
     private void toggleSavedExperience(DocumentSnapshot experience, TextView button) {
         FirebaseUser user = auth == null ? null : auth.getCurrentUser();
         if (user == null) {
             Toast.makeText(this, text("برای ذخیره تجربه وارد حساب شوید."), Toast.LENGTH_SHORT).show();
             return;
         }
-
         final String uid = user.getUid();
         final DocumentReference savedRef = db.collection("users").document(uid)
                 .collection("savedExperiences").document(experience.getId());
-
         button.setEnabled(false);
         savedRef.get().addOnSuccessListener(existing -> {
             if (existing.exists()) {
@@ -6424,7 +5863,6 @@ if (appliedThemeColor != currentThemeColor ||
                 data.put("userId", experience.getString("userId"));
                 data.put("title", firstNonEmpty(experience.getString("title"), text("تجربه")));
                 data.put("savedAt", FieldValue.serverTimestamp());
-
                 savedRef.set(data).addOnSuccessListener(unused -> {
                     button.setText(text("🔖 ذخیره‌شده"));
                     button.setContentDescription(text("🔖 ذخیره‌شده"));
@@ -6445,7 +5883,6 @@ if (appliedThemeColor != currentThemeColor ||
             Log.w("ExperienceBookmark", "Could not check bookmark", error);
         });
     }
-
     // پروفایل عمومی با چیدمان نزدیک به TikTok؛ اطلاعات خصوصی نمایش داده نمی‌شود.
     private void showPublicProfile(String uid, String fallbackName, String photoUrl) {
         if (uid == null || uid.trim().isEmpty()) return;
@@ -6455,14 +5892,12 @@ if (appliedThemeColor != currentThemeColor ||
             if (!username.isEmpty() && !username.startsWith("@")) username = "@" + username;
             String photo = firstNonEmpty(d.getString("photoUrl"), d.getString("profilePhoto"), d.getString("profilePhotoUrl"), d.getString("photo"), photoUrl, "");
             String myId = auth.getCurrentUser() == null ? "" : auth.getCurrentUser().getUid();
-
             LinearLayout panel = new LinearLayout(this);
             panel.setOrientation(LinearLayout.VERTICAL);
             panel.setGravity(Gravity.CENTER_HORIZONTAL);
             panel.setPadding(dp(18), dp(16), dp(18), dp(14));
             ScrollView scroll = new ScrollView(this);
             scroll.addView(panel);
-
             ImageView avatar = new ImageView(this);
             avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
             GradientDrawable avatarBg = new GradientDrawable();
@@ -6474,7 +5909,6 @@ if (appliedThemeColor != currentThemeColor ||
             panel.addView(avatar, new LinearLayout.LayoutParams(dp(112), dp(112)));
             if (!photo.isEmpty()) loadProfileImage(photo, avatar);
             avatar.setOnClickListener(v -> showLargeProfilePhoto(photo, name));
-
             TextView nameView = new TextView(this);
             nameView.setText(name);
             nameView.setTextSize(21);
@@ -6483,14 +5917,12 @@ if (appliedThemeColor != currentThemeColor ||
             nameView.setGravity(Gravity.CENTER);
             nameView.setPadding(0, dp(9), 0, dp(2));
             panel.addView(nameView, new LinearLayout.LayoutParams(-1, -2));
-
             TextView usernameView = new TextView(this);
             usernameView.setText(username.isEmpty() ? "@" + uid.substring(0, Math.min(8, uid.length())) : username);
             usernameView.setTextSize(14);
             usernameView.setTextColor(secondaryTextColor());
             usernameView.setGravity(Gravity.CENTER);
             panel.addView(usernameView, new LinearLayout.LayoutParams(-1, -2));
-
             LinearLayout stats = new LinearLayout(this);
             stats.setOrientation(LinearLayout.HORIZONTAL);
             stats.setGravity(Gravity.CENTER);
@@ -6505,7 +5937,6 @@ if (appliedThemeColor != currentThemeColor ||
             loadProfileCount(uid, "following", followingStat);
             followersStat.setOnClickListener(v -> showFollowList(uid, "followers", text("دنبال‌کنندگان")));
             followingStat.setOnClickListener(v -> showFollowList(uid, "following", text("دنبال می‌کند")));
-
             if (!myId.isEmpty() && !uid.equals(myId)) {
                 Button followButton = new Button(this);
                 followButton.setAllCaps(false);
@@ -6526,11 +5957,9 @@ if (appliedThemeColor != currentThemeColor ||
                 panel.addView(incoming, new LinearLayout.LayoutParams(-1, -2));
                 incoming.setOnClickListener(v -> showIncomingFriendRequests());
             }
-
             addProfileDetail(panel, text("درباره من"), firstNonEmpty(d.getString("bio"), d.getString("about"), d.getString("description")));
             addProfileDetail(panel, text("شهر"), firstNonEmpty(d.getString("city"), d.getString("location")));
             addProfileDetail(panel, text("تخصص"), firstNonEmpty(d.getString("profession"), d.getString("job"), d.getString("occupation")));
-
             if (uid.equals(myId)) {
                 Button editName = new Button(this);
                 editName.setText(text("✏️ تغییر نام نمایشی")); editName.setAllCaps(false);
@@ -6550,20 +5979,21 @@ if (appliedThemeColor != currentThemeColor ||
             profileDialog.show();
         }).addOnFailureListener(e -> Toast.makeText(this, text("پروفایل بارگذاری نشد؛ اتصال را بررسی کنید."), Toast.LENGTH_SHORT).show());
     }
-
     @Override
     protected void onPause() {
         stopActiveExperienceVideo();
+        if (profileSyncReceiverRegistered) {
+            try { unregisterReceiver(profileSyncReceiver); } catch (IllegalArgumentException ignored) { }
+            profileSyncReceiverRegistered = false;
+        }
         super.onPause();
     }
-
     // توقف متمرکز برای جلوگیری از باقی‌ماندن صدای ویدیوی قبلی در فید.
     private void stopActiveExperienceVideo() {
         VideoView video = activeExperienceVideo;
         TextView control = activeExperienceVideoControl;
         activeExperienceVideo = null;
         activeExperienceVideoControl = null;
-
         if (video != null) {
             try {
                 if (video.isPlaying()) video.pause();
@@ -6574,7 +6004,6 @@ if (appliedThemeColor != currentThemeColor ||
             control.setVisibility(View.VISIBLE);
         }
     }
-
     private GradientDrawable createVideoControlCircle() {
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
@@ -6582,7 +6011,6 @@ if (appliedThemeColor != currentThemeColor ||
         bg.setStroke(dp(1), 0x99FFFFFF);
         return bg;
     }
-
     private void startFeedVideo(VideoView video, TextView control, String key) {
         if (activeExperienceVideo != null && activeExperienceVideo != video) {
             stopActiveExperienceVideo();
@@ -6598,7 +6026,6 @@ if (appliedThemeColor != currentThemeColor ||
             control.setText("▶"); control.setVisibility(View.VISIBLE);
         }
     }
-
     private void toggleFeedVideo(VideoView video, TextView control, String key) {
         if (video == null) return;
         try {
@@ -6615,7 +6042,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
         } catch (Exception ignored) { control.setVisibility(View.VISIBLE); }
     }
-
     /** لینک امضاشده تازه می‌گیرد و ویدیو را فقط با تأیید کاربر در Movies ذخیره می‌کند. */
     private void saveExperienceVideo(String videoPath) {
         FirebaseUser user = auth.getCurrentUser();
@@ -6675,12 +6101,10 @@ if (appliedThemeColor != currentThemeColor ||
         }).start()).addOnFailureListener(e -> Toast.makeText(this,
                 text("دریافت توکن برای ذخیره ویدیو ناموفق بود"), Toast.LENGTH_LONG).show());
     }
-
     private String formatVideoTime(int milliseconds) {
         int seconds = Math.max(0, milliseconds / 1000);
         return String.format(java.util.Locale.US, "%02d:%02d", seconds / 60, seconds % 60);
     }
-
     private void showEditOwnDisplayName(String uid, String currentName) {
         EditText field = new EditText(this); field.setSingleLine(true); field.setText(currentName);
         field.setSelection(field.getText().length()); field.setHint(text("نام نمایشی"));
@@ -6696,7 +6120,6 @@ if (appliedThemeColor != currentThemeColor ||
                             .addOnFailureListener(e -> Toast.makeText(this, text("تغییر نام ناموفق بود"), Toast.LENGTH_SHORT).show());
                 }).show();
     }
-
     private void showMyReceivedReactions(String uid) {
         db.collection("experiences").whereEqualTo("userId", uid).limit(50).get()
                 .addOnSuccessListener(posts -> {
@@ -6715,7 +6138,6 @@ if (appliedThemeColor != currentThemeColor ||
                     dialog.show();
                 }).addOnFailureListener(e -> Toast.makeText(this, text("بارگذاری واکنش‌ها ناموفق بود"), Toast.LENGTH_SHORT).show());
     }
-
     private TextView createProfileStat(String label, String count) {
         TextView view = new TextView(this);
         view.setText(count + "\n" + label);
@@ -6725,7 +6147,6 @@ if (appliedThemeColor != currentThemeColor ||
         view.setPadding(dp(5), dp(5), dp(5), dp(5));
         return view;
     }
-
     private void loadProfileCount(String uid, String collection, TextView target) {
         db.collection("users").document(uid).collection(collection).get()
                 .addOnSuccessListener(q -> {
@@ -6733,7 +6154,6 @@ if (appliedThemeColor != currentThemeColor ||
                     target.setText(q.size() + "\n" + label);
                 });
     }
-
     private void refreshFollowButton(String targetUid, String myId, Button button) {
         db.collection("users").document(myId).collection("following").document(targetUid).get()
                 .addOnSuccessListener(doc -> {
@@ -6741,7 +6161,6 @@ if (appliedThemeColor != currentThemeColor ||
                     button.setEnabled(true);
                 }).addOnFailureListener(e -> button.setEnabled(true));
     }
-
     private void toggleFollow(String targetUid, String myId, Button button, TextView followersStat) {
         if (targetUid.equals(myId)) return;
         DocumentReference following = db.collection("users").document(myId).collection("following").document(targetUid);
@@ -6774,7 +6193,6 @@ if (appliedThemeColor != currentThemeColor ||
             Toast.makeText(this, text("وضعیت دنبال‌کردن دریافت نشد."), Toast.LENGTH_SHORT).show();
         });
     }
-
     private void showFollowList(String profileUid, String collection, String title) {
         db.collection("users").document(profileUid).collection(collection).get()
                 .addOnSuccessListener(snapshot -> {
@@ -6805,7 +6223,6 @@ if (appliedThemeColor != currentThemeColor ||
                     new AlertDialog.Builder(this).setTitle(title).setView(scroll).setPositiveButton(text("بستن"), null).show();
                 }).addOnFailureListener(e -> Toast.makeText(this, text("فهرست بارگذاری نشد."), Toast.LENGTH_SHORT).show());
     }
-
     private void addProfileDetail(LinearLayout panel, String label, String value) {
         if (value == null || value.trim().isEmpty()) return;
         TextView detail = new TextView(this);
@@ -6816,7 +6233,6 @@ if (appliedThemeColor != currentThemeColor ||
         detail.setPadding(dp(4), dp(7), dp(4), dp(7));
         panel.addView(detail, new LinearLayout.LayoutParams(-1, -2));
     }
-
     private void showLargeProfilePhoto(String photo, String name) {
         if (photo == null || photo.trim().isEmpty()) {
             Toast.makeText(this, text("این کاربر عکس پروفایل ندارد."), Toast.LENGTH_SHORT).show();
@@ -6828,7 +6244,6 @@ if (appliedThemeColor != currentThemeColor ||
         loadProfileImage(photo, image);
         new AlertDialog.Builder(this).setTitle(name).setView(image).setPositiveButton(text("بستن"), null).show();
     }
-
     private void setFriendButtonState(String otherUid, Button button) {
         String myId = auth.getCurrentUser() == null ? "" : auth.getCurrentUser().getUid();
         if (myId.isEmpty()) return;
@@ -6846,7 +6261,6 @@ if (appliedThemeColor != currentThemeColor ||
                     }
                 }).addOnFailureListener(e -> button.setText(text("🤝 درخواست دوستی")));
     }
-
     private void sendFriendRequest(String receiverId, Button button) {
         FirebaseUser current = auth.getCurrentUser();
         if (current == null) {
@@ -6886,7 +6300,6 @@ if (appliedThemeColor != currentThemeColor ||
                     Toast.makeText(this, text("بررسی درخواست دوستی ناموفق بود."), Toast.LENGTH_SHORT).show();
                 });
     }
-
     private void showIncomingFriendRequests() {
         FirebaseUser current = auth.getCurrentUser();
         if (current == null) return;
@@ -6929,7 +6342,6 @@ if (appliedThemeColor != currentThemeColor ||
                     new AlertDialog.Builder(this).setTitle(text("درخواست‌های دوستی")).setView(scroller).setPositiveButton(text("بستن"), null).show();
                 }).addOnFailureListener(e -> Toast.makeText(this, text("دریافت درخواست‌ها ناموفق بود؛ قوانین فایربیس را بررسی کنید."), Toast.LENGTH_LONG).show());
     }
-
     private void respondFriendRequest(DocumentSnapshot request, String status, Button accept, Button reject) {
         request.getReference().update("status", status)
                 .addOnSuccessListener(unused -> {
@@ -6940,11 +6352,9 @@ if (appliedThemeColor != currentThemeColor ||
                     if ("accepted".equals(status)) loadFriends();
                 }).addOnFailureListener(e -> Toast.makeText(this, text("ثبت پاسخ ناموفق بود؛ قوانین فایربیس را بررسی کنید."), Toast.LENGTH_LONG).show());
     }
-
     // =========================================================
     // بارگذاری عکس پروفایل
     // =========================================================
-
     private void loadProfileImage(String photoUrl, ImageView imageView) {
         if (photoUrl == null || photoUrl.trim().isEmpty() || imageView == null) return;
         final String storedUrl = photoUrl.trim();
@@ -6961,7 +6371,6 @@ if (appliedThemeColor != currentThemeColor ||
         }
         IMAGE_EXECUTOR.execute(() -> downloadProfileImage(storedUrl, imageView, storedUrl));
     }
-
     private void loadPrivateProfileImage(String storedUrl, ImageView imageView) {
         IMAGE_EXECUTOR.execute(() -> {
             HttpURLConnection connection = null;
@@ -6973,7 +6382,6 @@ if (appliedThemeColor != currentThemeColor ||
                 int queryIndex = objectPath.indexOf('?');
                 if (queryIndex >= 0) objectPath = objectPath.substring(0, queryIndex);
                 objectPath = URLDecoder.decode(objectPath, "UTF-8");
-
                 FirebaseUser currentUser = FirebaseAuth.getInstance().getCurrentUser();
                 if (currentUser == null) return;
                 String idToken = Tasks.await(currentUser.getIdToken(false)).getToken();
@@ -7008,7 +6416,6 @@ if (appliedThemeColor != currentThemeColor ||
             }
         });
     }
-
     private void showCachedProfileImage(File cached, ImageView imageView, String expectedTag) {
         IMAGE_EXECUTOR.execute(() -> {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -7026,7 +6433,6 @@ if (appliedThemeColor != currentThemeColor ||
             });
         });
     }
-
     private void downloadProfileImage(String url, ImageView imageView, String stableCacheKey) {
         HttpURLConnection connection = null;
         File temp = null;
@@ -7065,5 +6471,4 @@ if (appliedThemeColor != currentThemeColor ||
             if (connection != null) connection.disconnect();
         }
     }
-
 }
