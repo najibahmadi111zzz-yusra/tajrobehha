@@ -45,6 +45,9 @@ public class TajroFirebaseMessagingService extends FirebaseMessagingService {
         String body = "یک پیام جدید دریافت کردید.";
         String messageType = data.get("type");
         String senderName = data.get("senderName");
+        String senderId = data.get("senderId");
+        if (senderId == null || senderId.trim().isEmpty()) senderId = data.get("fromUserId");
+        if (senderId == null || senderId.trim().isEmpty()) senderId = data.get("userId");
         String messageId = data.get("messageId");
 
         if (senderName != null && !senderName.trim().isEmpty()) title = senderName;
@@ -67,7 +70,7 @@ public class TajroFirebaseMessagingService extends FirebaseMessagingService {
             if (notificationBody != null && !notificationBody.trim().isEmpty()) body = notificationBody;
         }
 
-        showNotification(title, body, messageId);
+        showNotification(title, body, messageId, senderId, senderName);
     }
 
     @Override
@@ -88,7 +91,7 @@ public class TajroFirebaseMessagingService extends FirebaseMessagingService {
                 .addOnFailureListener(error -> Log.e("FCM", "Could not save refreshed FCM token", error));
     }
 
-    private void showNotification(String title, String body, String messageId) {
+    private void showNotification(String title, String body, String messageId, String senderId, String senderName) {
         createNotificationChannel();
         Intent intent = new Intent(this, ChatActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -96,18 +99,41 @@ public class TajroFirebaseMessagingService extends FirebaseMessagingService {
             intent.putExtra("messageId", messageId);
         }
 
-        int requestCode = (messageId == null || messageId.isEmpty())
-                ? (int) (System.currentTimeMillis() & 0x7fffffff)
-                : messageId.hashCode();
+        String senderKey = (senderId != null && !senderId.trim().isEmpty())
+                ? senderId.trim()
+                : ((senderName != null && !senderName.trim().isEmpty()) ? senderName.trim() : "unknown_sender");
+        int stableSenderId = 1000 + (senderKey.hashCode() & 0x3fffffff);
+        int requestCode = stableSenderId;
         int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pendingFlags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pendingIntent = PendingIntent.getActivity(this, requestCode, intent, pendingFlags);
+
+        // یک اعلان پایدار برای هر فرستنده؛ پیام‌های تازه به تاریخچه همان اعلان افزوده می‌شوند.
+        android.content.SharedPreferences history = getSharedPreferences("chat_notification_history", MODE_PRIVATE);
+        String historyKey = "sender_" + senderKey;
+        String previous = history.getString(historyKey, "");
+        java.util.ArrayList<String> lines = new java.util.ArrayList<>();
+        if (previous != null && !previous.isEmpty()) {
+            for (String line : previous.split("\\n")) if (!line.isEmpty()) lines.add(line);
+        }
+        lines.add(body);
+        while (lines.size() > 5) lines.remove(0);
+        StringBuilder savedHistory = new StringBuilder();
+        for (String line : lines) {
+            if (savedHistory.length() > 0) savedHistory.append('\n');
+            savedHistory.append(line.replace("\n", " "));
+        }
+        history.edit().putString(historyKey, savedHistory.toString()).apply();
+        NotificationCompat.InboxStyle inboxStyle = new NotificationCompat.InboxStyle()
+                .setBigContentTitle(title)
+                .setSummaryText(lines.size() + " پیام از " + title);
+        for (String line : lines) inboxStyle.addLine(line);
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentTitle(title)
                 .setContentText(body)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setStyle(inboxStyle)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
@@ -124,10 +150,7 @@ public class TajroFirebaseMessagingService extends FirebaseMessagingService {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return;
 
-        int notificationId = messageId == null || messageId.isEmpty()
-                ? (int) (System.currentTimeMillis() & 0x7fffffff)
-                : messageId.hashCode();
-        NotificationManagerCompat.from(this).notify(notificationId, builder.build());
+        NotificationManagerCompat.from(this).notify(stableSenderId, builder.build());
     }
 
     private void createNotificationChannel() {
