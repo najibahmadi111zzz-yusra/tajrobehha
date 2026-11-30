@@ -47,7 +47,7 @@ public class ExchangeData {
             60L * 60L * 1000L; // یک ساعت
 
     private static final String SHAHZADA_URL =
-            "https://sarafi.af/fa/exchange-rates/sarai-shahzada";
+            "https://sarafi.af/en/exchange-rates";
 
     // ==================================================
     // ارزها
@@ -71,6 +71,7 @@ public class ExchangeData {
     private final SharedPreferences prefs;
     private final Context appContext;
     private volatile boolean ratesUpdateInProgress = false;
+    private final List<RateUpdateListener> rateUpdateListeners = new ArrayList<>();
 
     private ExchangeData(Context context) {
 
@@ -269,9 +270,18 @@ public class ExchangeData {
         updateRatesOnline();
     }
 
+    public interface RateUpdateListener {
+        void onRateUpdateFinished(boolean success);
+    }
+
     private void updateRatesOnline() {
+        updateRatesOnline(null);
+    }
+
+    private void updateRatesOnline(RateUpdateListener listener) {
 
         synchronized (this) {
+            if (listener != null) rateUpdateListeners.add(listener);
             if (ratesUpdateInProgress) {
                 return;
             }
@@ -281,8 +291,8 @@ public class ExchangeData {
         Thread thread =
                 new Thread(() -> {
 
-                    HttpURLConnection connection =
-                            null;
+                    HttpURLConnection connection = null;
+                    boolean updateSucceeded = false;
 
                     try {
 
@@ -355,120 +365,69 @@ public class ExchangeData {
                         reader.close();
                         inputStream.close();
 
-                        String page =
-                                html.toString();
+                        String page = html.toString();
 
-                        boolean updated =
-                                false;
+                        // تمام نرخ‌های موردنیاز ابتدا فقط خوانده و اعتبارسنجی می‌شوند.
+                        // هیچ مقداری تا موفقیت کامل همه ارزها در حافظه ذخیره نمی‌شود.
+                        String[] codes = {
+                                "USD", "EUR", "GBP", "SAR", "AED",
+                                "KWD", "INR", "PKR", "TRY", "IRR"
+                        };
+                        String[] appCurrencies = {
+                                USD, EUR, GBP, SAR, AED,
+                                KWD, INR, PKR, TRY, TOMAN
+                        };
+                        boolean[] thousandUnits = {
+                                false, false, false, false, false,
+                                false, true, true, false, true
+                        };
+                        double[][] parsedRates = new double[codes.length][2];
+                        boolean allRatesValid = true;
 
-                        // دالر
-                        updated |= updateShahzadaRate(
-                                page,
-                                "USD",
-                                USD,
-                                false
-                        );
+                        for (int i = 0; i < codes.length; i++) {
+                            double[] pair = parseShahzadaRate(
+                                    page, codes[i], thousandUnits[i]);
+                            if (pair == null) {
+                                allRatesValid = false;
+                                break;
+                            }
+                            parsedRates[i][0] = pair[0];
+                            parsedRates[i][1] = pair[1];
+                        }
 
-                        // یورو
-                        updated |= updateShahzadaRate(
-                                page,
-                                "EUR",
-                                EUR,
-                                false
-                        );
-
-                        // پوند
-                        updated |= updateShahzadaRate(
-                                page,
-                                "GBP",
-                                GBP,
-                                false
-                        );
-
-                        // ریال سعودی
-                        updated |= updateShahzadaRate(
-                                page,
-                                "SAR",
-                                SAR,
-                                false
-                        );
-
-                        // درهم امارات
-                        updated |= updateShahzadaRate(
-                                page,
-                                "AED",
-                                AED,
-                                false
-                        );
-
-                        // دینار عراق
-                        updated |= updateShahzadaRate(
-                                page,
-                                "IQD",
-                                IQD,
-                                false
-                        );
-
-                        // دینار کویت
-                        updated |= updateShahzadaRate(
-                                page,
-                                "KWD",
-                                KWD,
-                                false
-                        );
-
-                        // روپیه هند
-                        updated |= updateShahzadaRate(
-                                page,
-                                "INR",
-                                INR,
-                                false
-                        );
-
-                        // روپیه پاکستان
-                        updated |= updateShahzadaRate(
-                                page,
-                                "PKR",
-                                PKR,
-                                true
-                        );
-
-                        // لیر ترکیه
-                        updated |= updateShahzadaRate(
-                                page,
-                                "TRY",
-                                TRY,
-                                false
-                        );
-
-                        // تومان ایران
-                        updated |= updateShahzadaRate(
-                                page,
-                                "IRR",
-                                TOMAN,
-                                true
-                        );
-
-                        if (updated) {
-
-                            prefs.edit()
-                                    .putLong(
-                                            KEY_LAST_RATE_UPDATE,
-                                            System.currentTimeMillis()
-                                    )
-                                    .apply();
+                        if (allRatesValid) {
+                            SharedPreferences.Editor editor = prefs.edit();
+                            for (int i = 0; i < appCurrencies.length; i++) {
+                                String currency = appCurrencies[i];
+                                double buy = parsedRates[i][0];
+                                double sell = parsedRates[i][1];
+                                editor.putFloat(BUY_RATE_PREFIX + currency, (float) buy);
+                                editor.putFloat(SELL_RATE_PREFIX + currency, (float) sell);
+                                editor.putFloat(RATE_PREFIX + currency, (float) sell);
+                            }
+                            editor.putLong(KEY_LAST_RATE_UPDATE, System.currentTimeMillis());
+                            editor.apply();
+                            updateSucceeded = true;
                         }
 
                     } catch (Exception e) {
-
                         e.printStackTrace();
-
                     } finally {
+                        if (connection != null) connection.disconnect();
 
-                        if (connection != null) {
-                            connection.disconnect();
+                        List<RateUpdateListener> listenersToNotify;
+                        synchronized (ExchangeData.this) {
+                            ratesUpdateInProgress = false;
+                            listenersToNotify = new ArrayList<>(rateUpdateListeners);
+                            rateUpdateListeners.clear();
                         }
-                        ratesUpdateInProgress = false;
+                        for (RateUpdateListener pendingListener : listenersToNotify) {
+                            try {
+                                pendingListener.onRateUpdateFinished(updateSucceeded);
+                            } catch (Exception callbackError) {
+                                callbackError.printStackTrace();
+                            }
+                        }
                     }
 
                 });
@@ -480,154 +439,52 @@ public class ExchangeData {
     // خواندن خرید و فروش از صفحه سرای شهزاده
     // ==================================================
 
-    private boolean updateShahzadaRate(
+    private double[] parseShahzadaRate(
             String html,
             String code,
-            String appCurrency,
             boolean thousandUnit
     ) {
-
         try {
+            String text = html.replaceAll("<[^>]*>", " ")
+                    .replace("&nbsp;", " ")
+                    .replace("&#160;", " ")
+                    .replace("&amp;", "&")
+                    .replaceAll("\\s+", " ");
 
-            /*
-             * تگ‌های HTML را حذف می‌کنیم
-             * تا جدول سایت به متن ساده تبدیل شود.
-             */
-
-            String text =
-                    html.replaceAll(
-                            "<[^>]*>",
-                            " "
-                    );
-
-            text =
-                    text.replace(
-                            "&nbsp;",
-                            " "
-                    );
-
-            text =
-                    text.replace(
-                            "&#160;",
-                            " "
-                    );
-
-            text =
-                    text.replaceAll(
-                            "\\s+",
-                            " "
-                    );
-
-            /*
-             * دنبال ردیف ارز می‌گردیم.
-             *
-             * مثال:
-             *
-             * USD - دالر آمریکا 64.55 64.60
-             */
-
-            // ساختار فعلی سایت به شکل USD/AFN است، نه USD -
-            // ابتدا قالب جدید و سپس قالب قدیمی را امتحان می‌کنیم.
-            Pattern pattern =
-                    Pattern.compile(
-                            code
-                                    + "\\s*/\\s*AFN\\b.*?"
-                                    + "(\\d+(?:[.,]\\d+)?)"
-                                    + "\\s+"
-                                    + "(\\d+(?:[.,]\\d+)?)",
-                            Pattern.CASE_INSENSITIVE
-                    );
-
-            Matcher matcher =
-                    pattern.matcher(text);
-
-            if (!matcher.find()) {
-                Pattern oldPattern = Pattern.compile(
-                        code + "\\s*-.*?(\\d+(?:[.,]\\d+)?)\\s+(\\d+(?:[.,]\\d+)?)",
-                        Pattern.CASE_INSENSITIVE
-                );
-                matcher = oldPattern.matcher(text);
-                if (!matcher.find()) return false;
-            }
-
-            double buy =
-                    parseNumber(
-                            matcher.group(1)
-                    );
-
-            double sell =
-                    parseNumber(
-                            matcher.group(2)
-                    );
-
-            if (buy <= 0 || sell <= 0) {
-                return false;
-            }
-
-            /*
-             * در سایت سرای شهزاده:
-             *
-             * تومان و روپیه پاکستان
-             * با واحد "هزار" نمایش داده می‌شوند.
-             *
-             * مثلاً:
-             * PKR = 226
-             *
-             * یعنی:
-             * 0.226 افغانی برای یک روپیه
-             *
-             * و:
-             * IRR = 0.28
-             *
-             * یعنی:
-             * 0.00028 افغانی برای یک تومان
-             *
-             * برای اینکه با ساختار فعلی برنامه
-             * سازگار باشیم، تبدیل می‌کنیم.
-             */
-
-            if (thousandUnit
-                    && PKR.equals(appCurrency)) {
-
-                buy = buy / 1000.0;
-                sell = sell / 1000.0;
-            }
-
-            if (thousandUnit
-                    && TOMAN.equals(appCurrency)) {
-
-                buy = buy / 1000.0;
-                sell = sell / 1000.0;
-            }
-
-            setBuyRate(
-                    appCurrency,
-                    buy
+            // هر ردیف تا نماد ارز بعدی جدا می‌شود تا اعداد ردیف‌های دیگر مخلوط نشوند.
+            Pattern rowPattern = Pattern.compile(
+                    "\\b" + Pattern.quote(code)
+                            + "\\s*/\\s*AFN\\b(.*?)(?=\\b[A-Z]{3}\\s*/\\s*AFN\\b|$)",
+                    Pattern.CASE_INSENSITIVE
             );
+            Matcher rowMatcher = rowPattern.matcher(text);
+            if (!rowMatcher.find()) return null;
 
-            setSellRate(
-                    appCurrency,
-                    sell
+            String row = rowMatcher.group(1);
+            // نشانگر هزار واحدی ممکن است به صورت ^1K یا 1K در HTML بیاید.
+            row = row.replaceFirst("(?i)^\\s*\\^?\\s*1K\\b", " ");
+
+            Pattern numberPattern = Pattern.compile(
+                    "([0-9][0-9,]*(?:\\.[0-9]+)?)"
             );
+            Matcher numberMatcher = numberPattern.matcher(row);
+            if (!numberMatcher.find()) return null;
+            double buy = parseNumber(numberMatcher.group(1));
+            if (!numberMatcher.find()) return null;
+            double sell = parseNumber(numberMatcher.group(1));
 
-            /*
-             * برای جلوگیری از خراب شدن بخش‌های
-             * قبلی برنامه، rate فعلی را برابر
-             * نرخ فروش قرار می‌دهیم.
-             */
+            if (Double.isNaN(buy) || Double.isInfinite(buy)
+                    || Double.isNaN(sell) || Double.isInfinite(sell)
+                    || buy <= 0 || sell <= 0) return null;
 
-            setRate(
-                    appCurrency,
-                    sell
-            );
-
-            return true;
-
+            if (thousandUnit) {
+                buy /= 1000.0;
+                sell /= 1000.0;
+            }
+            return new double[]{buy, sell};
         } catch (Exception e) {
-
             e.printStackTrace();
-
-            return false;
+            return null;
         }
     }
 
@@ -730,14 +587,26 @@ public class ExchangeData {
     }
 
     public boolean hasOnlineRateUpdate() {
-
         return getLastRateUpdateTime() > 0;
     }
 
-    public void forceUpdateRates() {
+    public boolean areRatesFresh() {
+        long last = getLastRateUpdateTime();
+        long now = System.currentTimeMillis();
+        return last > 0 && now >= last && now - last < RATE_UPDATE_INTERVAL;
+    }
 
-        // هنگام ورود دوباره به صفحه صرافی، نرخ بازار دوباره دریافت شود.
+    public boolean hasFreshOnlineRate(String currency) {
+        // دینار عراق در جدول سرای شهزاده منبع فعلی ندارد.
+        return currency != null && !IQD.equals(currency) && areRatesFresh();
+    }
+
+    public void forceUpdateRates() {
         updateRatesOnline();
+    }
+
+    public void forceUpdateRates(RateUpdateListener listener) {
+        updateRatesOnline(listener);
     }
 
     // ==================================================
