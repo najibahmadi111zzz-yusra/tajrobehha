@@ -5847,6 +5847,8 @@ private void uploadProfilePhoto(Uri uri) {
 
                                 loadUsers();
                                 refreshMyProfileAvatar();
+                                sendBroadcast(new Intent("com.tajro.app.PROFILE_UPDATED")
+                                        .setPackage(getPackageName()).putExtra("userId", myId));
 
                                 if (myProfileDialogImage != null) {
                                     loadImage(url, myProfileDialogImage);
@@ -6735,6 +6737,11 @@ private void showChatCachedImage(File file, ImageView imageView, Object expected
     @Override
     protected void onResume() {
         super.onResume();
+        // پس از بازگشت از صفحه حساب، نام و عکس دوستان از Firestore تازه‌سازی شود.
+        if (!insideChat) {
+            loadUsers();
+            refreshMyProfileAvatar();
+        }
 
         // وضعیت آنلاین در سطح کل برنامه توسط TajroApplication مدیریت می‌شود.
         // اینجا عمداً وضعیت را تغییر نمی‌دهیم تا جابه‌جایی بین صفحه‌ها
@@ -7342,4 +7349,4 @@ private void blockCurrentUser() {
 
 }
     
-    }
+}
