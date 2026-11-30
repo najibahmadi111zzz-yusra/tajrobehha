@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -769,6 +770,20 @@ public class ExchangeActivity extends Activity {
         main.setOrientation(LinearLayout.VERTICAL);
         main.setPadding(dp(14), dp(12), dp(14), dp(22));
         scrollView.addView(main);
+
+        // کشیدن صفحه به پایین در ابتدای صفحه، نرخ‌های بازار را دستی تازه می‌کند.
+        final float[] refreshTouchStartY = new float[]{0f};
+        scrollView.setOnTouchListener((view, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                refreshTouchStartY[0] = event.getY();
+            } else if (event.getAction() == MotionEvent.ACTION_UP) {
+                float distance = event.getY() - refreshTouchStartY[0];
+                if (scrollView.getScrollY() == 0 && distance > dp(90)) {
+                    refreshMarketRates();
+                }
+            }
+            return false;
+        });
 
         // سربرگ جمع‌وجور و حرفه‌ای
         LinearLayout header = new LinearLayout(this);
@@ -2955,10 +2970,48 @@ public class ExchangeActivity extends Activity {
     // موجودی همه ارزها
     // =========================================================
 
+    private void refreshMarketRates() {
+        Toast.makeText(this,
+                text("در حال دریافت نرخ‌های تازه...", "Refreshing market rates...",
+                        "د تازه نرخونو ترلاسه کول...", "تازہ ریٹس حاصل ہو رہے ہیں...", "ताज़ा दरें प्राप्त हो रही हैं..."),
+                Toast.LENGTH_SHORT).show();
+
+        exchangeData.forceUpdateRates(success -> runOnUiThread(() -> {
+            updateBalance();
+            updateRate();
+            if (success) {
+                Toast.makeText(this,
+                        text("نرخ همه ارزها تازه شد.", "All currency rates have been refreshed.",
+                                "د ټولو اسعارو نرخونه تازه شول.", "تمام کرنسیوں کے ریٹس تازہ ہو گئے۔", "सभी मुद्राओं की दरें ताज़ा हो गईं।"),
+                        Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this,
+                        text("دریافت نرخ‌ها کامل نشد؛ نرخ قبلی به‌عنوان نرخ تازه نشان داده نمی‌شود.",
+                                "Rates could not be fully refreshed; old rates are not marked as current.",
+                                "د نرخونو تازه کول بشپړ نه شول؛ زاړه نرخونه د تازه په توګه نه ښودل کېږي.",
+                                "ریٹس مکمل تازہ نہیں ہو سکے؛ پرانے ریٹس کو موجودہ نہیں دکھایا جائے گا۔",
+                                "दरें पूरी तरह ताज़ा नहीं हुईं; पुरानी दरों को वर्तमान नहीं दिखाया जाएगा।"),
+                        Toast.LENGTH_LONG).show();
+            }
+        }));
+    }
+
     private void showBalances() {
 
         StringBuilder result =
                 new StringBuilder();
+
+        boolean ratesFresh = exchangeData.areRatesFresh();
+        if (!ratesFresh) {
+            result.append(text(
+                    "نرخ‌های بازار هنوز تازه نشده‌اند؛ صفحه را از بالا به پایین بکشید تا نرخ‌ها دریافت شوند.",
+                    "Market rates are not fresh yet. Pull down from the top to refresh them.",
+                    "د بازار نرخونه لا تازه شوي نه دي؛ د تازه کولو لپاره پاڼه ښکته کش کړئ.",
+                    "مارکیٹ ریٹس تازہ نہیں ہیں؛ تازہ کرنے کے لیے صفحہ نیچے کھینچیں۔",
+                    "बाज़ार दरें अभी ताज़ा नहीं हैं; ताज़ा करने के लिए पेज नीचे खींचें।"
+            ));
+            result.append("\n\n");
+        }
 
         for (String currency : currencies) {
 
@@ -2966,7 +3019,9 @@ public class ExchangeActivity extends Activity {
                     exchangeData.getBalance(currency);
 
             double rate =
-                    exchangeData.getRate(currency);
+                    ExchangeData.AFN.equals(currency)
+                            ? 1.0
+                            : exchangeData.getRate(currency);
 
             result.append(
                     getCurrencyFlag(currency)
@@ -3004,7 +3059,9 @@ public class ExchangeActivity extends Activity {
             );
 
             result.append(
-                    formatNumber(rate)
+                    exchangeData.hasFreshOnlineRate(currency)
+                            ? formatNumber(rate)
+                            : text("در دسترس نیست", "Unavailable", "نه شته", "دستیاب نہیں", "उपलब्ध नहीं")
             );
 
             result.append("\n\n");
@@ -3748,4 +3805,4 @@ public class ExchangeActivity extends Activity {
         rateRefreshHandler.removeCallbacks(rateRefreshRunnable);
         super.onPause();
     }
-                               }
+            }
