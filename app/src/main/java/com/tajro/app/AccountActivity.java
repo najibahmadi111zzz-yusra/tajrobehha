@@ -1880,6 +1880,8 @@ public void onVerificationFailed(FirebaseException e) {
                         SetOptions.merge()
                 )
                 .addOnSuccessListener(unused -> {
+                    sendBroadcast(new Intent("com.tajro.app.PROFILE_UPDATED")
+                            .setPackage(getPackageName()).putExtra("userId", user.getUid()));
 
                     Toast.makeText(
                             AccountActivity.this,
@@ -1952,10 +1954,13 @@ public void onVerificationFailed(FirebaseException e) {
 
         db.collection("users")
                 .document(user.getUid())
-                .set(
-                        data,
-                        SetOptions.merge()
-                );
+                .set(data, SetOptions.merge())
+                .addOnSuccessListener(unused -> sendBroadcast(
+                        new Intent("com.tajro.app.PROFILE_UPDATED")
+                                .setPackage(getPackageName())
+                                .putExtra("userId", user.getUid())))
+                .addOnFailureListener(error -> android.util.Log.e(
+                        "AccountProfile", "Could not save initial profile", error));
     }
 
     // ==========================================
