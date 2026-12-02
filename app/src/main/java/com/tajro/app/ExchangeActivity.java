@@ -33,7 +33,13 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.text.SimpleDateFormat;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 public class ExchangeActivity extends Activity {
 
@@ -52,6 +58,20 @@ public class ExchangeActivity extends Activity {
     private TextView balanceText;
     private TextView ratesInfoText;
 
+    // نرخ مستقل طلا و نقره؛ هیچ‌یک از داده‌های معاملات ارز را تغییر نمی‌دهد.
+    private Spinner metalCurrencySpinner;
+    private LinearLayout metalsCard;
+    private TextView goldPricesText;
+    private TextView silverPricesText;
+    private TextView metalsUpdateText;
+    private double goldSpotUsdOz = 0;
+    private double silverSpotUsdOz = 0;
+    private long metalsUpdatedAt = 0;
+    private boolean metalsRequestInProgress = false;
+    private static final String METALS_PREFS = "tajro_metal_rates_cache";
+    private static final double TROY_OUNCE_GRAMS = 31.1035d;
+    private static final long METALS_REFRESH_INTERVAL = 60L * 60L * 1000L;
+
     private String[] currencies;
 
     private String appliedLanguage;
@@ -66,6 +86,7 @@ public class ExchangeActivity extends Activity {
                 exchangeData.forceUpdateRates();
                 rateRefreshHandler.postDelayed(() -> updateRate(), 20000L);
             }
+            refreshMetalPrices(false);
             rateRefreshHandler.postDelayed(this, 60L * 60L * 1000L);
         }
     };
@@ -142,6 +163,18 @@ public class ExchangeActivity extends Activity {
         if ("روپیه پاکستانی".equals(fa)) return "روبية باكستانية";
         if ("لیر ترکیه".equals(fa)) return "ليرة تركية";
         if ("تومان".equals(fa)) return "تومان";
+        if ("نرخ طلا".equals(fa)) return "سعر الذهب";
+        if ("نرخ نقره".equals(fa)) return "سعر الفضة";
+        if ("عیار".equals(fa)) return "العيار";
+        if ("قیمت هر گرام".equals(fa)) return "السعر لكل غرام";
+        if ("انتخاب ارز محلی".equals(fa)) return "اختر العملة المحلية";
+        if ("منبع: Gold API".equals(fa)) return "المصدر: Gold API";
+        if ("قیمت‌ها نرخ لحظه‌ای جهانی بر اساس هر گرام‌اند؛ نرخ خریدوفروش زیورآلات محلی ممکن است متفاوت باشد.".equals(fa)) return "الأسعار فورية استرشادية لكل غرام؛ وقد تختلف أسعار شراء وبيع المشغولات محلياً.";
+        if ("آخرین بروزرسانی: ".equals(fa)) return "آخر تحديث: ";
+        if ("در حال دریافت نرخ طلا و نقره...".equals(fa)) return "جارٍ جلب أسعار الذهب والفضة...";
+        if ("نرخ فلزات دریافت نشد؛ اتصال اینترنت را بررسی کنید.".equals(fa)) return "تعذر جلب أسعار المعادن؛ تحقق من اتصال الإنترنت.";
+        if ("در انتظار دریافت نرخ".equals(fa)) return "بانتظار جلب السعر";
+        if ("قیمت محلی در دسترس نیست".equals(fa)) return "السعر المحلي غير متاح";
         if ("خرید".equals(fa)) return "شراء";
         if ("فروش".equals(fa)) return "بيع";
         if ("نقدی".equals(fa)) return "نقدي";
@@ -810,6 +843,9 @@ public class ExchangeActivity extends Activity {
         headerLp.bottomMargin = dp(12);
         main.addView(header, headerLp);
 
+        // نرخ طلا و نقره در همان صفحه صرافی؛ جدا از فرم و اطلاعات معاملات.
+        createMetalsCard(main);
+
         // کارت مشخصات مشتری
         LinearLayout customerCard = makeCard();
         customerCard.addView(sectionLabel(text("اطلاعات مشتری", "Customer details", "د پېرودونکي معلومات", "صارف کی معلومات", "ग्राहक विवरण")));
@@ -940,6 +976,8 @@ public class ExchangeActivity extends Activity {
         setContentView(scrollView);
         updateBalance();
         updateRate();
+        loadCachedMetalPrices();
+        refreshMetalPrices(false);
     }
 
     private void addToolRow(LinearLayout parent, String firstText, String secondText,
@@ -958,6 +996,323 @@ public class ExchangeActivity extends Activity {
         first.setOnClickListener(firstAction);
         second.setOnClickListener(secondAction);
         parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+
+    // =========================================================
+    // نرخ طلا و نقره - مستقل از سیستم معاملات ارز
+    // =========================================================
+
+    private void createMetalsCard(LinearLayout parent) {
+        metalsCard = makeCard();
+        metalsCard.addView(sectionLabel(text(
+                "نرخ طلا", "Gold rate", "د سرو زرو نرخ", "سونے کی شرح", "सोने का भाव"
+        )));
+
+        TextView currencyLabel = makeText(text(
+                "انتخاب ارز محلی", "Select local currency", "ځايي اسعار وټاکئ",
+                "مقامی کرنسی منتخب کریں", "स्थानीय मुद्रा चुनें"
+        ), 12);
+        currencyLabel.setTextColor(EX_MUTED);
+        metalsCard.addView(currencyLabel);
+
+        metalCurrencySpinner = new Spinner(this);
+        ArrayAdapter<String> adapter = createCurrencyAdapter(currencies);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        metalCurrencySpinner.setAdapter(adapter);
+
+        String preferred = LocalCurrencyManager.getSelectedOrDetectedCurrency(this);
+        for (int i = 0; i < currencies.length; i++) {
+            if (preferred != null && preferred.equals(currencies[i])) {
+                metalCurrencySpinner.setSelection(i);
+                break;
+            }
+        }
+        styleSpinner(metalCurrencySpinner);
+        metalsCard.addView(metalCurrencySpinner, new LinearLayout.LayoutParams(-1, dp(42)));
+
+        goldPricesText = makeText(text(
+                "در انتظار دریافت نرخ", "Waiting for price", "د نرخ ترلاسه کېدو ته انتظار",
+                "قیمت کے انتظار میں", "भाव की प्रतीक्षा"
+        ), 13);
+        goldPricesText.setTextColor(EX_TEXT);
+        goldPricesText.setPadding(dp(4), dp(8), dp(4), dp(7));
+        metalsCard.addView(goldPricesText);
+
+        TextView silverHeading = sectionLabel(text(
+                "نرخ نقره", "Silver rate", "د سپینو زرو نرخ", "چاندی کی شرح", "चाँदी का भाव"
+        ));
+        metalsCard.addView(silverHeading);
+
+        silverPricesText = makeText(text(
+                "در انتظار دریافت نرخ", "Waiting for price", "د نرخ ترلاسه کېدو ته انتظار",
+                "قیمت کے انتظار میں", "भाव की प्रतीक्षा"
+        ), 13);
+        silverPricesText.setTextColor(EX_TEXT);
+        silverPricesText.setPadding(dp(4), dp(8), dp(4), dp(7));
+        metalsCard.addView(silverPricesText);
+
+        metalsUpdateText = makeText("", 11);
+        metalsUpdateText.setTextColor(EX_MUTED);
+        metalsUpdateText.setPadding(dp(4), dp(3), dp(4), dp(2));
+        metalsCard.addView(metalsUpdateText);
+
+        TextView source = makeText(text(
+                "منبع: Gold API", "Source: Gold API", "سرچینه: Gold API",
+                "ماخذ: Gold API", "स्रोत: Gold API"
+        ), 11);
+        source.setTextColor(EX_TEAL);
+        metalsCard.addView(source);
+
+        TextView disclaimer = makeText(text(
+                "قیمت‌ها نرخ لحظه‌ای جهانی بر اساس هر گرام‌اند؛ نرخ خریدوفروش زیورآلات محلی ممکن است متفاوت باشد.",
+                "Indicative live spot prices per gram; local jewelry buying and selling prices may differ.",
+                "دا هر ګرام لپاره د بازار اټکلي شېبه‌یي نرخ دی؛ د ګاڼو ځايي پېر او پلور بیه توپیر لرلی شي.",
+                "یہ فی گرام عالمی اسپاٹ قیمت ہے؛ مقامی زیورات کی خرید و فروخت کی قیمت مختلف ہو سکتی ہے۔",
+                "ये प्रति ग्राम वैश्विक स्पॉट भाव हैं; स्थानीय आभूषण खरीद-बिक्री की कीमत अलग हो सकती है।"
+        ), 10);
+        disclaimer.setTextColor(EX_MUTED);
+        disclaimer.setPadding(dp(4), dp(4), dp(4), 0);
+        metalsCard.addView(disclaimer);
+
+        metalCurrencySpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parentView, View view, int position, long id) {
+                if (position >= 0 && position < currencies.length) {
+                    LocalCurrencyManager.saveSelectedCurrency(
+                            ExchangeActivity.this, currencies[position]);
+                    renderMetalPrices();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parentView) { }
+        });
+
+        addCard(parent, metalsCard);
+    }
+
+    private void loadCachedMetalPrices() {
+        android.content.SharedPreferences cache =
+                getSharedPreferences(METALS_PREFS, MODE_PRIVATE);
+        goldSpotUsdOz = Double.longBitsToDouble(
+                cache.getLong("gold_usd_oz_bits", Double.doubleToLongBits(0d)));
+        silverSpotUsdOz = Double.longBitsToDouble(
+                cache.getLong("silver_usd_oz_bits", Double.doubleToLongBits(0d)));
+        metalsUpdatedAt = cache.getLong("updated_at", 0L);
+        renderMetalPrices();
+    }
+
+    private void refreshMetalPrices(boolean force) {
+        if (metalsRequestInProgress) return;
+        if (!force && metalsUpdatedAt > 0
+                && System.currentTimeMillis() - metalsUpdatedAt < METALS_REFRESH_INTERVAL) {
+            return;
+        }
+
+        metalsRequestInProgress = true;
+        if (metalsUpdateText != null) {
+            metalsUpdateText.setText(text(
+                    "در حال دریافت نرخ طلا و نقره...", "Fetching gold and silver rates...",
+                    "د سرو زرو او سپینو زرو نرخونه ترلاسه کېږي...",
+                    "سونے اور چاندی کے ریٹس حاصل ہو رہے ہیں...",
+                    "सोने और चाँदी के भाव प्राप्त हो रहे हैं..."
+            ));
+        }
+
+        Thread worker = new Thread(() -> {
+            HttpURLConnection goldConnection = null;
+            HttpURLConnection silverConnection = null;
+            try {
+                JSONObject gold = fetchMetalJson("https://api.gold-api.com/price/XAU");
+                JSONObject silver = fetchMetalJson("https://api.gold-api.com/price/XAG");
+
+                double newGold = gold.optDouble("price", 0d);
+                double newSilver = silver.optDouble("price", 0d);
+                if (!isValidMetalPrice(newGold) || !isValidMetalPrice(newSilver)) {
+                    throw new IllegalStateException("Invalid precious metal price");
+                }
+
+                String goldUpdated = gold.optString("updatedAt", "");
+                String silverUpdated = silver.optString("updatedAt", "");
+                long sourceTime = parseMetalTimestamp(goldUpdated);
+                long silverTime = parseMetalTimestamp(silverUpdated);
+                long updated = sourceTime > 0 && silverTime > 0
+                        ? Math.min(sourceTime, silverTime) : System.currentTimeMillis();
+
+                runOnUiThread(() -> {
+                    goldSpotUsdOz = newGold;
+                    silverSpotUsdOz = newSilver;
+                    metalsUpdatedAt = updated;
+                    getSharedPreferences(METALS_PREFS, MODE_PRIVATE).edit()
+                            .putLong("gold_usd_oz_bits", Double.doubleToLongBits(newGold))
+                            .putLong("silver_usd_oz_bits", Double.doubleToLongBits(newSilver))
+                            .putLong("updated_at", updated)
+                            .apply();
+                    metalsRequestInProgress = false;
+                    renderMetalPrices();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    metalsRequestInProgress = false;
+                    if (metalsUpdateText != null) {
+                        if (metalsUpdatedAt > 0) {
+                            renderMetalPrices();
+                            metalsUpdateText.setText(metalsUpdateText.getText() + "\n"
+                                    + text("دریافت تازه انجام نشد؛ نرخ ذخیره‌شده نمایش داده می‌شود.",
+                                    "Refresh failed; showing the last saved prices.",
+                                    "تازه کول ناکام شو؛ وروستی خوندي نرخونه ښودل کېږي.",
+                                    "تازہ کاری ناکام؛ آخری محفوظ قیمت دکھائے جا رہے ہیں۔",
+                                    "रीफ्रेश विफल; अंतिम सहेजे भाव दिखाए जा रहे हैं।"));
+                        } else {
+                            metalsUpdateText.setText(text(
+                                    "نرخ فلزات دریافت نشد؛ اتصال اینترنت را بررسی کنید.",
+                                    "Could not fetch metal prices; check your internet connection.",
+                                    "د فلزاتو نرخونه ترلاسه نه شول؛ انټرنېټ وګورئ.",
+                                    "دھاتوں کے ریٹس نہیں ملے؛ انٹرنیٹ چیک کریں۔",
+                                    "धातुओं के भाव नहीं मिले; इंटरनेट जाँचें।"
+                            ));
+                        }
+                    }
+                });
+            }
+        }, "PreciousMetalRates");
+        worker.start();
+    }
+
+    private JSONObject fetchMetalJson(String endpoint) throws Exception {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(endpoint).openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(15000);
+            connection.setRequestProperty("Accept", "application/json");
+            connection.setRequestProperty("User-Agent", "NTAJ-Android");
+            int status = connection.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new java.io.IOException("Metal API HTTP " + status);
+            }
+            InputStream stream = connection.getInputStream();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"));
+            StringBuilder body = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) body.append(line);
+            reader.close();
+            stream.close();
+            return new JSONObject(body.toString());
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private boolean isValidMetalPrice(double value) {
+        return value > 0 && !Double.isNaN(value) && !Double.isInfinite(value);
+    }
+
+    private long parseMetalTimestamp(String value) {
+        if (value == null || value.trim().isEmpty()) return 0L;
+        String[] patterns = {
+                "yyyy-MM-dd'T'HH:mm:ssX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        };
+        for (String pattern : patterns) {
+            try {
+                SimpleDateFormat parser = new SimpleDateFormat(pattern, Locale.US);
+                parser.setTimeZone(TimeZone.getTimeZone("UTC"));
+                Date parsed = parser.parse(value);
+                if (parsed != null) return parsed.getTime();
+            } catch (Exception ignored) { }
+        }
+        return 0L;
+    }
+
+    private void renderMetalPrices() {
+        if (goldPricesText == null || silverPricesText == null) return;
+        String currency = ExchangeData.AFN;
+        if (metalCurrencySpinner != null && metalCurrencySpinner.getSelectedItem() != null) {
+            int position = metalCurrencySpinner.getSelectedItemPosition();
+            if (position >= 0 && position < currencies.length) currency = currencies[position];
+        }
+
+        if (!isValidMetalPrice(goldSpotUsdOz) || !isValidMetalPrice(silverSpotUsdOz)) {
+            String waiting = text("در انتظار دریافت نرخ", "Waiting for price",
+                    "د نرخ ترلاسه کېدو ته انتظار", "قیمت کے انتظار میں", "भाव की प्रतीक्षा");
+            goldPricesText.setText(waiting);
+            silverPricesText.setText(waiting);
+            return;
+        }
+
+        double localPerUsd = getLocalCurrencyPerUsd(currency);
+        boolean localAvailable = isValidMetalPrice(localPerUsd);
+        goldPricesText.setText(buildMetalRows(true, currency, localPerUsd, localAvailable));
+        silverPricesText.setText(buildMetalRows(false, currency, localPerUsd, localAvailable));
+
+        if (metalsUpdateText != null) {
+            String time = new SimpleDateFormat("yyyy/MM/dd  HH:mm", Locale.getDefault())
+                    .format(new Date(metalsUpdatedAt));
+            metalsUpdateText.setText(text(
+                    "آخرین بروزرسانی: ", "Last updated: ", "وروستی تازه کېدل: ",
+                    "آخری تازہ کاری: ", "अंतिम अपडेट: "
+            ) + time);
+        }
+    }
+
+    private double getLocalCurrencyPerUsd(String currency) {
+        if (ExchangeData.USD.equals(currency)) return 1d;
+        if (ExchangeData.AFN.equals(currency)) {
+            if (!exchangeData.hasFreshOnlineRate(ExchangeData.USD)) return 0d;
+            return exchangeData.getRate(ExchangeData.USD);
+        }
+
+        // نرخ‌های فعلی صرافی به افغانی برای هر واحد ارز هستند؛
+        // بنابراین تبدیل USD به ارز انتخابی از مسیر AFN انجام می‌شود.
+        if (!exchangeData.hasFreshOnlineRate(ExchangeData.USD)
+                || !exchangeData.hasFreshOnlineRate(currency)) return 0d;
+        double afnPerUsd = exchangeData.getRate(ExchangeData.USD);
+        double afnPerLocal = exchangeData.getRate(currency);
+        if (!isValidMetalPrice(afnPerUsd) || !isValidMetalPrice(afnPerLocal)) return 0d;
+        return afnPerUsd / afnPerLocal;
+    }
+
+    private String buildMetalRows(boolean gold, String currency,
+                                 double localPerUsd, boolean localAvailable) {
+        StringBuilder result = new StringBuilder();
+        result.append(text("عیار", "Purity", "عیار", "خالص پن", "शुद्धता"));
+        result.append("       ");
+        result.append(text("قیمت هر گرام", "Price per gram", "د هر ګرام بیه",
+                "فی گرام قیمت", "प्रति ग्राम कीमत"));
+        result.append("\n");
+
+        int[] purities = gold ? new int[]{24, 22, 21, 18, 14}
+                : new int[]{999, 925, 900};
+        for (int purity : purities) {
+            double factor = gold ? purity / 24d : purity / 1000d;
+            double usdPerGram = (gold ? goldSpotUsdOz : silverSpotUsdOz)
+                    / TROY_OUNCE_GRAMS * factor;
+            result.append(gold ? purity + "K" : String.valueOf(purity));
+            result.append("       $");
+            result.append(formatMetalNumber(usdPerGram));
+            result.append(" USD");
+            if (localAvailable) {
+                result.append("   •   ");
+                result.append(formatMetalNumber(usdPerGram * localPerUsd));
+                result.append(" ");
+                result.append(getCurrencyDisplayName(currency));
+            }
+            result.append("\n");
+        }
+        if (!localAvailable) {
+            result.append(text("قیمت محلی در دسترس نیست", "Local price unavailable",
+                    "ځايي بیه نشته", "مقامی قیمت دستیاب نہیں", "स्थानीय कीमत उपलब्ध नहीं"));
+        }
+        return result.toString().trim();
+    }
+
+    private String formatMetalNumber(double value) {
+        if (!isValidMetalPrice(value)) return "—";
+        return String.format(Locale.US, "%,.2f", value);
     }
 
     // =========================================================
@@ -2976,6 +3331,7 @@ public class ExchangeActivity extends Activity {
                         "د تازه نرخونو ترلاسه کول...", "تازہ ریٹس حاصل ہو رہے ہیں...", "ताज़ा दरें प्राप्त हो रही हैं..."),
                 Toast.LENGTH_SHORT).show();
 
+        refreshMetalPrices(true);
         exchangeData.forceUpdateRates(success -> runOnUiThread(() -> {
             updateBalance();
             updateRate();
@@ -3794,6 +4150,7 @@ public class ExchangeActivity extends Activity {
             exchangeData.forceUpdateRates();
             updateBalance();
             updateRate();
+            refreshMetalPrices(false);
             rateRefreshHandler.postDelayed(() -> updateRate(), 15000L);
             rateRefreshHandler.removeCallbacks(rateRefreshRunnable);
             rateRefreshHandler.postDelayed(rateRefreshRunnable, 60L * 60L * 1000L);
